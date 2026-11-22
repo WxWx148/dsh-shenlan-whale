@@ -25,6 +25,7 @@ import { homedir, tmpdir } from 'node:os'
 import { execFile, spawn } from 'node:child_process'
 import { connect as netConnect } from 'node:net'
 import { promisify } from 'node:util'
+import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import { assetUrl } from '../lib/structure.mjs'
 
@@ -35,6 +36,12 @@ const LOGIN_MODES = Object.freeze(['ticket', 'password', 'qr'])
 export const MODE_LABELS = Object.freeze({ ticket: '票据', password: '密码', qr: '扫码' })
 /** 二维码图片由统一资源口转发；前缀只在 structure 里定义一份 */
 const QR_ROUTE = assetUrl('napcat/qr')
+/** 本文件在 <插件根>/channel/ 下 */
+const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
+/**
+ * 老位置：NapCat 以前装在插件自己的数据目录里（`~/.dsh/qq-fish/napcat/<版本>`）。
+ * 现在可以装到任何盘（配置里 `channel.napcatDir` 说了算），这里只作兜底。
+ */
 const DEFAULT_NAPCAT_ROOT = path.join(homedir(), '.dsh', 'qq-fish', 'napcat')
 /** 一张二维码 3 分钟后基本就废了；超过这个时间只提示「过期」，不替用户判定失败 */
 const QR_FRESH_MS = 180_000
@@ -156,6 +163,33 @@ export function installFromLauncher(script) {
  * 顺序：启动脚本里写明的 → 启动脚本自己所在目录 → `~/.dsh/qq-fish/napcat/<版本>` 里最新的一个。
  * 不联网、不猜版本号；找不到就说找不到。
  */
+/**
+ * 版本目录的候选根，按可信度排：
+ *   1. 与插件同级的「深蓝QQ桥/vendor/napcat」（这台机器上装的位置）；
+ *   2. 环境变量（临时换一份包时不用改配置）；
+ *   3. `~/.dsh/qq-fish/napcat`（老位置，插件数据目录里）。
+ * 只返回那几个根，具体版本由 resolveInstall 去扫；找不到就说找不到，不猜。
+ */
+export function candidateRoots(input = {}) {
+  const home = input.home || homedir()
+  const fromEnv = String(process.env.SHENLAN_NAPCAT_ROOT || '').trim()
+  const list = [
+    path.resolve(ROOT, '..', '深蓝QQ桥', 'vendor', 'napcat'),
+    fromEnv,
+    path.join(home, '.dsh', 'qq-fish', 'napcat'),
+  ].filter(Boolean)
+  return list.filter((one, index, all) => all.indexOf(one) === index)
+}
+
+/**
+ * 找 NapCat 装在哪。
+ *
+ * 顺序：配置里写明的 `channel.napcatDir` → 启动脚本里写明的 → 启动脚本自己所在目录
+ *      → 候选根里版本号最大的一个。
+ *
+ * 配置里填了**只认它**：填错却悄悄用另一个目录，用户会以为「设置没生效」，
+ * 然后反复去改一个本来就不生效的路径。填错要看得见 —— 这条与 SnowLuma 一致。
+ */
 export function resolveInstall(input = {}) {
   const home = input.home || homedir()
   const launcherPath = text(input.launcherPath)
@@ -164,6 +198,20 @@ export function resolveInstall(input = {}) {
     try {
       if (existsSync(launcherPath)) launcherText = readFileSync(launcherPath, 'utf8')
     } catch {}
+  }
+  const configured = text(input.dir)
+  if (configured) {
+    if (existsSync(path.join(configured, 'napcat.bat'))) {
+      return { ok: true, dir: configured, launcherPath, launcherText, source: 'config' }
+    }
+    return {
+      ok: false,
+      dir: configured,
+      launcherPath,
+      launcherText,
+      source: 'config',
+      error: '配置里的 NapCat 目录用不了：' + configured + ' 里没有 napcat.bat',
+    }
   }
 
   const fromScript = installFromLauncher(launcherText)
@@ -175,28 +223,49 @@ export function resolveInstall(input = {}) {
     return { ok: true, dir: path.dirname(launcherPath), launcherPath, launcherText, source: 'launcher-dir' }
   }
 
-  const root = path.join(home, '.dsh', 'qq-fish', 'napcat')
-  try {
-    const versions = readdirSync(root, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => entry.name)
-      .sort()
-      .reverse()
-    for (const version of versions) {
-      const dir = path.join(root, version)
-      if (existsSync(path.join(dir, 'napcat.bat'))) {
-        return { ok: true, dir, launcherPath, launcherText, source: 'scan' }
+  const roots = input.roots || candidateRoots({ home })
+  for (const root of roots) {
+    try {
+      const versions = readdirSync(root, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => entry.name)
+        .sort()
+        .reverse()
+      for (const version of versions) {
+        const dir = path.join(root, version)
+        if (existsSync(path.join(dir, 'napcat.bat'))) {
+          return { ok: true, dir, launcherPath, launcherText, source: 'scan' }
+        }
       }
-    }
-  } catch {}
+    } catch {}
+  }
 
   return {
     ok: false,
     dir: '',
     launcherPath,
     launcherText,
-    error: '找不到 NapCat：启动脚本路径和 ' + root + ' 下都没有 napcat.bat',
+    error: '找不到 NapCat：启动脚本路径、' + roots.join('、') + ' 下都没有 napcat.bat',
   }
+}
+
+/**
+ * 「NapCat 自己的 node 进程」那条 PowerShell 查询。
+ *
+ * 判据是「命令行里带**它自己的安装目录**」+「入口是 napcat.mjs / index.js」。
+ * 以前写死 `qq-fish\napcat\`，后果是「装到别的盘就认不出进程」：看门狗反复拉起、
+ * 切后端时又杀不掉，最后两个 NapCat 抢 3001，表现成「连不上」。
+ *
+ * 只回 PID（纯数字），路径不经过 stdout —— PowerShell 的输出编码是系统代码页，
+ * 中文路径回去就成乱码了，匹配一定失败。
+ */
+export function processQuery(dir) {
+  const needle = String(dir || '').replace(/'/g, "''")
+  return (
+    "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object { " +
+    "$_.CommandLine -and $_.CommandLine.IndexOf('" + needle + "', [StringComparison]::OrdinalIgnoreCase) -ge 0 " +
+    "-and $_.CommandLine -match '(napcat\\.mjs|index\\.js)' } | ForEach-Object { $_.ProcessId }"
+  )
 }
 
 export function qrPathOf(installDir) {
@@ -404,7 +473,10 @@ export function describeLogin(input = {}) {
   const qr = input.qr && typeof input.qr === 'object' ? input.qr : null
   const socket = input.socket && typeof input.socket === 'object' ? input.socket : null
   const loginError = text(raw?.loginError) || text(input.error)
-  const online = channelState === 'online'
+  // 通道在线 ≠ NapCat 在线。双后端下这条通道可能连着 SnowLuma，
+  // 而 NapCat 根本没跑 —— 只按通道状态报 online，面板就会写「已登录，通道也连着」，
+  // 实际进程都不在。必须它自己也可达（WebUI 答得上话）才算。
+  const online = channelState === 'online' && reachable === true
 
   let phase = 'unknown'
   if (channelState === 'off') phase = 'off'
@@ -564,9 +636,12 @@ export class NapCatLogin {
 
   install() {
     const launcherPath = text(this.channelConfig.napcatBat)
-    const key = launcherPath
+    const configuredDir = text(this.channelConfig.napcatDir)
+    // 缓存键要带上目录：只按启动脚本缓存的话，用户改了 napcatDir 之后
+    // 面板还会一直用上一份「找不到」的结论，看起来像设置没生效。
+    const key = launcherPath + '|' + configuredDir
     if (this.cachedInstall && this.cachedInstallKey === key) return this.cachedInstall
-    const found = resolveInstall({ launcherPath })
+    const found = resolveInstall({ launcherPath, dir: configuredDir })
     this.cachedInstall = found
     this.cachedInstallKey = key
     return found
@@ -769,7 +844,7 @@ export class NapCatLogin {
    *   表现就是「掉线后再也回不来，但面板说 QQ 在跑」。
    *
    * 现在只认两样：
-   *   1. NapCat 自己的 node 进程（命令行里带 `qq-fish/napcat` 且入口是 napcat.mjs / index.js）；
+   *   1. NapCat 自己的 node 进程（命令行里带**它自己的安装目录**、入口是 napcat.mjs / index.js）；
    *   2. NapCat WebUI 端口（6099）真的有人应答。
    */
   async agentRunning() {
@@ -784,16 +859,19 @@ export class NapCatLogin {
    * NapCat 的 node 进程在不在。
    *
    * 只按命令行认，不按进程名认：`node.exe` 在这台机器上还跑着 DSH、WorkBuddy 等，
-   * 杀错一个就是另一场事故。命令行里必须同时出现 `qq-fish\napcat\` 与入口文件名。
+   * 杀错一个就是另一场事故。命令行里必须同时出现**它自己的安装目录**与入口文件名。
+   * 目录从 `install()` 拿，所以 NapCat 装到哪个盘都认得出。
    */
   async napcatRunning() {
     if (this.platform !== 'win32') return false
+    const dir = this.install().dir
+    if (!dir) return false
     try {
       const { stdout } = await this.execImpl('powershell.exe', [
         '-NoProfile',
         '-NonInteractive',
         '-Command',
-        "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object { $_.CommandLine -match 'qq-fish[\\\\/]napcat[\\\\/]' -and $_.CommandLine -match '(napcat\\.mjs|index\\.js)' } | Select-Object -First 1 -ExpandProperty ProcessId",
+        processQuery(dir),
       ], { timeout: 8000, windowsHide: true })
       return /\d/.test(text(stdout))
     } catch {
@@ -843,6 +921,9 @@ export class NapCatLogin {
         error = plan.error || plan.installError
       }
       const state = this.channelState()
+      // WebUI 关了但通道连着：这种情形只能靠进程本身判断它到底在不在，
+      // 否则会把「在跑、登录着、只是没开 WebUI」误报成「不知道登录到哪一步」。
+      if (!reachable && state === 'online' && (await this.napcatRunning())) reachable = true
       // 登录成了、通道没连上：这时候探一下端口，把「服务端没开」和「令牌不对」分开。
       // 其它阶段不探 —— 还没登录时端口本来就不该通，探了只会给出误导。
       if (state !== 'online' && state !== 'off' && String(raw?.loginPhase || '') === 'ready') {
@@ -1024,9 +1105,8 @@ export class NapCatLogin {
   async ensure(options = {}) {
     const cfg = this.channelConfig
     if (cfg.enabled === false) return { ok: false, skipped: 'channel-disabled' }
-    if (options.reason === 'boot' && cfg.autoStartNapcat !== true) {
-      return { ok: false, skipped: 'autostart-off', message: '开机自启关着；需要时点「启动协议端」' }
-    }
+    // 开机时不再问「要不要自启」：Windows 启动项那套已经删了，开机拉起协议端
+    // 由插件自己在 index.js 里调（模式是哪个就起哪个）。这里只负责「进程没起来就拉起来」。
     // 换号之后这里才是关键一步：把新号的 OneBot 服务端补上。
     // 补完如果进程已经在跑（用的是旧配置），下面会重启一次让它读到新文件。
     const repaired = this.repairOneBotConfig()
@@ -1217,16 +1297,18 @@ export class NapCatLogin {
   /**
    * 关掉 NapCat 自己的进程，给重启用。
    *
-   * 只杀 `qq-fish\napcat\` 下的 node（napcat.mjs / index.js），**绝不杀 QQ.exe**：
+   * 只杀**它自己安装目录下**的 node（napcat.mjs / index.js），**绝不杀 QQ.exe**：
    * 用户自己的 QQ 客户端也叫 QQ.exe，一刀切会把用户正在聊的 QQ 一起关掉。
    */
   async kill() {
     if (this.platform !== 'win32') return { ok: false, error: '只支持 Windows' }
+    const dir = this.install().dir
+    if (!dir) return { ok: false, error: '认不出 NapCat 装在哪，不敢按目录杀进程' }
     const script = [
-      // 只认 NapCat 自己的进程：命令行里同时有 `qq-fish\napcat\` 与入口文件名。
+      // 只认 NapCat 自己的进程：命令行里同时有它自己的安装目录与入口文件名。
       // **不要**再 `Get-Process QQ | Stop-Process`：那会把用户正在用的 QQ 客户端一起关掉，
       // 而且 NapCat 用的是自己那份 QQ 内核，和用户客户端不是同一个进程。
-      "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object { $_.CommandLine -match 'qq-fish[\\\\/]napcat[\\\\/]' -and $_.CommandLine -match '(napcat\\.mjs|index\\.js)' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
+      processQuery(dir) + ' | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }',
     ].join('; ')
     try {
       await this.execImpl('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {

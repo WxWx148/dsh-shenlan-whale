@@ -257,7 +257,8 @@ for (const one of STRUCTURE.parents.filter((item) => item.status === 'landed')) 
   const block = act.slice(act.indexOf('export const ACTION_OPS'), act.indexOf('])', act.indexOf('export const ACTION_OPS')))
   const declared = [...block.matchAll(/'([^']+)'/g)].map((one) => one[1])
   if (!idx.includes("route === '/action'")) problems.push('R13 宿主没挂 /action')
-  if (declared.length !== 22) problems.push(`R13 动作清单应是 22 项，实际 ${declared.length}`)
+  // 0.47.25 加了 connection.switch / connection.webui；0.47.28 加了 connection.attach（接入 QQ 进程）、0.47.29 加了 connection.start（只拉起进程），22 → 26
+  if (declared.length !== 26) problems.push(`R13 动作清单应是 26 项，实际 ${declared.length}`)
   const legacy = [
     '/memory/remember', '/memory/edit-self', '/memory/forget-self', '/memory/remember-self',
     '/memory/edit', '/memory/edit-person', '/memory/edit-group', '/memory/forget',

@@ -664,7 +664,7 @@ await check('登录状态：票据失效时把二维码摆出来，并给出可�
       lastAttempt: null,
     }),
   }
-  const view = detailView({ runtime, channel: { state: () => 'offline' }, id: 'connection.status', at: 5000 })
+  const view = detailView({ runtime, channel: { state: () => 'offline' }, id: 'connection.napcat', at: 5000 })
   assert.equal(view.kind, 'rows')
   const state = view.rows.find((row) => row.id === 'state')
   assert.equal(state.meta, '等扫码')
@@ -696,7 +696,7 @@ await check('自动出码关掉：状态说清楚，但「扫码登录」仍然�
       lastAttempt: null,
     }),
   }
-  const view = detailView({ runtime, channel: { state: () => 'offline' }, id: 'connection.status', at: 5000 })
+  const view = detailView({ runtime, channel: { state: () => 'offline' }, id: 'connection.napcat', at: 5000 })
   const state = view.rows.find((row) => row.id === 'state')
   assert.match(state.desc, /自动二维码关着/)
   assert.ok(state.actions.some((action) => action.action === 'login-qr'))

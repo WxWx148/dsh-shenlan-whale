@@ -174,11 +174,14 @@ await check('重启只杀 NapCat 的进程，命令行里没有「杀 QQ」', as
   const login = base({
     exec: async (_bin, args) => { captured = String(args?.[3] || ''); return { stdout: '' } },
   })
+  // 安装目录显式给一份假的：真去扫本机目录，用例结果会随「这台机器把 NapCat 装在哪」变
+  login.install = () => ({ ok: true, dir: 'C:\\fake\\napcat\\4.18.41', source: 'config' })
   login.napcatRunning = async () => false
   login.webui = () => ({ ok: false })
   const result = await login.kill()
   assert.equal(result.ok, true)
-  assert.match(captured, /qq-fish/)
+  assert.ok(captured.includes('C:\\fake\\napcat\\4.18.41'), '命令里必须是它自己的安装目录')
+  assert.doesNotMatch(captured, /qq-fish/, '不许再写死老位置：装到别的盘就认不出、杀不掉')
   assert.match(captured, /napcat/)
   assert.doesNotMatch(captured, /Get-Process QQ/i, '不许再一刀切杀用户 QQ')
 })

@@ -24,6 +24,8 @@ export const ACTION_OPS = Object.freeze([
   'chat.reset', 'qq.send', 'qzone.post',
   'skill.forget', 'skill.amend', 'skill.teach', 'skill.set',
   'config.reload',
+  // 双后端：切换、打开 WebUI、只拉起进程、把注入挂到 QQ 上。R13 要求界面用到的每个 op 都在这张表里。
+  'connection.switch', 'connection.webui', 'connection.start', 'connection.attach',
 ])
 
 /** 把原分支的读参规则原样留在这里，省得每个 op 重复一遍。 */
@@ -181,6 +183,35 @@ export async function runAction(op, args = {}, ctx = {}) {
       }
       return result
     }
+
+    // 切协议端 / 打开它的 WebUI。
+    //
+    // 为什么放进写操作而不是新开两条路由：它们会**改变运行状态**（停一个进程、起一个进程），
+    // 和 /config 那种「改一个值」不是一回事；放进这张表里，前端只需要一个 action helper。
+    // 实现留在 index.js：它持有 applyBackend 那一份唯一的切换顺序，这里只做参数校验。
+    case 'connection.switch':
+      if (!ctx.backend || typeof ctx.backend.switchTo !== 'function') {
+        return failure('BUSINESS_FAILED', { message: '插件里没有接上协议端切换（旧版本副本？）' })
+      }
+      return ctx.backend.switchTo(str(args.backend))
+
+    case 'connection.webui':
+      if (!ctx.backend || typeof ctx.backend.openWebui !== 'function') {
+        return failure('BUSINESS_FAILED', { message: '插件里没有接上 WebUI 启动（旧版本副本？）' })
+      }
+      return ctx.backend.openWebui(str(args.backend))
+
+    case 'connection.start':
+      if (!ctx.backend || typeof ctx.backend.start !== 'function') {
+        return failure('BUSINESS_FAILED', { message: '插件里没有接上「拉起协议端」（旧版本副本？）' })
+      }
+      return ctx.backend.start(str(args.backend))
+
+    case 'connection.attach':
+      if (!ctx.backend || typeof ctx.backend.attach !== 'function') {
+        return failure('BUSINESS_FAILED', { message: '插件里没有接上「接入 QQ 进程」（旧版本副本？）' })
+      }
+      return ctx.backend.attach()
 
     default:
       return null

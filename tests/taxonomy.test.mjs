@@ -78,10 +78,12 @@ await check('七个页面：每个都落在已声明的域里（总览/设置除
   assert.equal(regionOfDetail('nope.thing'), '')
 })
 
-await check('十三个设置分组：每个都有合法域，且都有内容', () => {
+await check('十五个设置分组：每个都有合法域，且都有内容', () => {
   // 0.30.0 删掉「面板与外观」那一组（独立端口服务没写过），从 13 组降到 12 组；
   // 0.44 加回「模型」这一组（modelProvider/model 以前只活在错误提示里），回到 13 组。
-  assert.equal(PANEL_GROUPS.length, 13)
+  // 0.47.25 把 QQ 连接拆成三组（通用 / NapCat / SnowLuma）：两个后端要填的东西不同，
+  // 混在一张表里会让人去改「NapCat 登录方式」来修 SnowLuma —— 15 组。
+  assert.equal(PANEL_GROUPS.length, 15)
   for (const group of PANEL_GROUPS) {
     assert.ok(DOMAIN_IDS.includes(group.domain), `分组 ${group.id} 的 domain 不合法`)
     assert.ok(itemsOf(group.id).length > 0, `分组 ${group.label} 是空的`)

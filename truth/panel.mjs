@@ -50,7 +50,11 @@ export const PANEL_GROUPS = Object.freeze([
   { id: 'sandbox', label: '沙箱', desc: '自治档位、预算、熔断、工作区', domain: 'capability' },
   { id: 'usage', label: '花费', desc: 'token、单价、日预算', domain: 'budget' },
   { id: 'model', label: '模型', desc: '用哪个模型回话；留空就跟着宿主当前选择', domain: 'runtime' },
-  { id: 'channel', label: 'QQ 连接', desc: '连哪个协议端、怎么登录', domain: 'runtime' },
+  { id: 'channel', label: 'QQ 连接', desc: '连哪个协议端、通道开不开、掉线怎么办', domain: 'runtime' },
+  // 两个后端各自成组：它们要填的东西不一样（一个有登录方式，一个只有目录与端口），
+  // 混在一张表里就会有人去改「NapCat 登录方式」来修 SnowLuma。
+  { id: 'napcat', label: 'NapCat（自己登录）', desc: '启动脚本、登录方式、它那份 OneBot 令牌', domain: 'runtime' },
+  { id: 'snowluma', label: 'SnowLuma（注入桌面 QQ）', desc: '安装目录、管理端口、它那份 OneBot 令牌', domain: 'runtime' },
   { id: 'ops', label: '日志与排障', desc: '日志级别、脱敏', domain: 'runtime' },
 ])
 
@@ -183,30 +187,51 @@ const RAW_ITEMS = [
     hint: '调高更会推理、也更贵；调低更快更省但容易犯迷糊。改完下一条消息就生效，不用重启',
   }),
 
-  // ── QQ 连接 ───────────────────────────────────────────────────
+  // ── QQ 连接（通用）──────────────────────────────────────────────
+  // 这里只放「两个后端都适用」的键。各后端自己的东西各自成组（napcat / snowluma），
+  // 混在一张表里的后果是：用户改「NapCat 登录方式」时会以为 SnowLuma 也在用同一套。
   bool('channel.enabled', '启用 QQ 通道', 'channel'),
-  bool('channel.autoStartNapcat', '开机自启 NapCat', 'channel', { hint: '开启后登录 Windows 自动运行启动脚本；关闭后需手动双击' }),
-  text('channel.napcatBat', 'NapCat 启动脚本', 'channel', { placeholder: 'E:\\深蓝鲸\\启动NapCat.bat' }),
-  bool('channel.watchdogEnabled', '掉线自愈', 'channel', { hint: '掉线超过设定时间：先重连；仍离线且不在等扫码时，重启协议端（每小时最多 2 次，不碰你的 QQ 客户端）' }),
+  // 模式选择放在最前：它决定下面两组里哪一组的地址/令牌在生效。
+  oneOf('channel.backend', '协议端（连哪个）', 'channel', ['napcat', 'snowluma'], {
+    hint: '同一时间只能开一个（两个都占 3001）。切换时会先停旧的、再起新的，几秒内生效。NapCat 要自己扫码登录；SnowLuma 注入你已经登录的桌面 QQ，插件会顺手把注入挂上',
+  }),
+  bool('channel.autoStartBackend', '打开宿主时自动拉起协议端', 'channel', {
+    hint: '关掉后打开 DSH 只连通道、不碰进程，改由你在「QQ 连接」里点「启动 SnowLuma / 启动 NapCat」。不想一开宿主就让 QQ、注入端、协议端一起挤着启动（风扇立刻转起来）时关掉它',
+  }),
+  bool('channel.watchdogEnabled', '掉线自愈', 'channel', { hint: '掉线超过设定时间：先重连；仍离线且不在等扫码时，重启当前协议端（每小时最多 2 次，不碰你的 QQ 客户端）' }),
   num('channel.watchdogMinutes', '掉线多久后处理', 'channel', { min: 1, max: 60, unit: '分钟', hint: '默认 2 分钟；正在等扫码时不会重启' }),
-  text('channel.wsUrl', 'OneBot 地址', 'channel', { level: LEVEL.RESTART, placeholder: 'ws://127.0.0.1:3001' }),
-  text('channel.token', 'OneBot 令牌', 'channel', { secret: true, level: LEVEL.RESTART, hint: '只显示「已配置 / 未配置」' }),
+  text('channel.wsUrl', 'OneBot 地址（兜底）', 'channel', { level: LEVEL.RESTART, placeholder: 'ws://127.0.0.1:3001', hint: '下面两组里没填地址时用这个' }),
+  text('channel.token', 'OneBot 令牌（兜底）', 'channel', { secret: true, level: LEVEL.RESTART, hint: '下面两组里没填令牌时用这个；只显示「已配置 / 未配置」' }),
   text('channel.selfId', '我的 QQ 号（深蓝）', 'channel', { level: LEVEL.RESTART, hint: '深蓝自己登录的号。留空 = 自动跟随 QQ 桥当前登录的号；填了就必须和协议端登录号一致，否则认不出自己的发言' }),
   text('identity.ownerId', '用户 QQ 号（主人）', 'channel', { risk: RISK.HIGH, hint: '深蓝认准这个号是主人：私聊、指令、撤回确认都靠它。填用户自己的号，不是深蓝的号' }),
-num('channel.maxOutputTokens', '单次最多生成多少 token', 'channel', { min: 256, max: 8000, step: 64, unit: 'token', hint: '思考也算在内；太小会把正文挤没，出现「只想不说」' }),
-num('channel.turnTimeoutMs', '等模型多久', 'channel', { min: 10_000, max: 180_000, step: 5_000, unit: '毫秒', format: 'ms', hint: '超时不再弹「没做成」，改用一句人话兜底' }),
-  oneOf('channel.login.mode', '登录方式', 'channel', ['ticket', 'password', 'qr'], {
-    hint: '票据优先：扫一次后不用再扫；密码只在票据失效时兜底；扫码每次都要扫。改完立即生效',
-  }),
-  bool('channel.login.autoQr', '票据失效时自动出二维码', 'channel', {
-    hint: '关掉后票据失效不会自动出码，要你在「QQ 连接」里点「改用扫码」才出',
-  }),
+  num('channel.maxOutputTokens', '单次最多生成多少 token', 'channel', { min: 256, max: 8000, step: 64, unit: 'token', hint: '思考也算在内；太小会把正文挤没，出现「只想不说」' }),
+  num('channel.turnTimeoutMs', '等模型多久', 'channel', { min: 10_000, max: 180_000, step: 5_000, unit: '毫秒', format: 'ms', hint: '超时不再弹「没做成」，改用一句人话兜底' }),
   bool('qzone.enabled', '允许发 QQ 空间说说', 'channel', { hint: '打开后，主人可以说“发条说说”，也可由模型调用 qzone_post；默认关闭' }),
   num('qzone.dailyLimit', '每天最多发几条说说', 'channel', { min: 0, max: 10, unit: '条', hint: '0 = 不发；默认 2' }),
-  text('channel.login.password', 'QQ 密码（密码方式用）', 'channel', {
+
+  // ── NapCat（自己登录的那一套）──────────────────────────────────
+  // 这一组只在模式是 NapCat 时生效；SnowLuma 不认这些键（它没有登录这回事）。
+  text('channel.napcatBat', 'NapCat 启动脚本', 'napcat', { placeholder: 'E:\\深蓝鲸\\启动NapCat.bat', hint: '插件靠它找到 NapCat 装在哪；启动与重启都由插件自己调，不再写 Windows 启动项' }),
+  text('channel.napcatDir', 'NapCat 安装目录', 'napcat', { placeholder: '留空按启动脚本找；也可填 E:\\深蓝QQ桥\\vendor\\napcat\\4.18.41', hint: '有 napcat.bat 的那个版本目录。填了就只认它：进程识别、二维码、onebot11_<QQ>.json 全跟着它走' }),
+  oneOf('channel.login.mode', '登录方式', 'napcat', ['ticket', 'password', 'qr'], {
+    hint: '票据优先：扫一次后不用再扫；密码只在票据失效时兜底；扫码每次都要扫。改完立即生效',
+  }),
+  bool('channel.login.autoQr', '票据失效时自动出二维码', 'napcat', {
+    hint: '关掉后票据失效不会自动出码，要你在「连接 → NapCat」里点「改用扫码」才出',
+  }),
+  text('channel.login.password', 'QQ 密码（密码方式用）', 'napcat', {
     secret: true,
     hint: '只用于密码方式；存在本机 config.json，不会写进日志。也可填 32 位 MD5。留空表示不修改',
   }),
+  text('channel.backends.napcat.wsUrl', 'NapCat 地址', 'napcat', { placeholder: '留空 = 用兜底地址（ws://127.0.0.1:3001）' }),
+  text('channel.backends.napcat.token', 'NapCat 令牌', 'napcat', { secret: true, hint: 'NapCat 那份 OneBot 服务端自己的令牌；留空 = 用兜底令牌' }),
+
+  // ── SnowLuma（注入桌面 QQ 的那一套）─────────────────────────────
+  text('channel.backends.snowluma.wsUrl', 'SnowLuma 地址', 'snowluma', { placeholder: '留空 = 用兜底地址' }),
+  text('channel.backends.snowluma.token', 'SnowLuma 令牌', 'snowluma', { secret: true, hint: 'SnowLuma WebUI 里那个 OneBot 服务端的 accessToken，两家令牌不一样，不要混用' }),
+  text('channel.snowlumaDir', 'SnowLuma 安装目录', 'snowluma', { placeholder: '留空自动找：同级「深蓝QQ桥/vendor/snowluma」与 ~/.dsh/snowluma' }),
+  num('channel.snowlumaPort', 'SnowLuma 管理端口', 'snowluma', { min: 1, max: 65_535, unit: '端口', hint: '它 WebUI 的端口，默认 5099。改成别的之后这里也要跟着改，否则插件以为它没起来' }),
+  text('channel.snowlumaPassword', 'SnowLuma 初始密码', 'snowluma', { secret: true, hint: '只在它第一次初始化时生效（config/webui.json 已存在时会被忽略）。留空则用它已有密码，但随机密码只打印在终端，抓不到' }),
 
   // ── 说话的节奏 ────────────────────────────────────────────────
   num('guard.replyQuotaPerHour', '每群每小时最多回几条', 'guard', { min: 1, max: 200, hint: '按回复算，不按气泡；一句话拆三条只占一条' }),
@@ -436,6 +461,10 @@ const UNITS = Object.freeze({
  * 直接把机器值摆给人看，等于让人猜 —— 而这几项恰好都是改错会出事的高危项。
  */
 const OPTION_LABELS = Object.freeze({
+  'channel.backend': Object.freeze({
+    napcat: 'NapCat：独立登录（自己扫码/票据，算一次新设备登录）',
+    snowluma: 'SnowLuma：注入已登录的桌面 QQ（借真人会话，不新增登录）',
+  }),
   'channel.login.mode': Object.freeze({
     ticket: '票据（沿用协议端已登录的号，扫一次后不再扫）',
     password: '密码（票据失效时兜底）',

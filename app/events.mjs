@@ -12,7 +12,7 @@
  */
 
 /** 一处状态摘要。每项单独兜底：某个对象还没装配好时整条链不能崩。 */
-export function eventKeyOf({ runtime, sandbox, channel, napcat } = {}) {
+export function eventKeyOf({ runtime, sandbox, channel, napcat, snowluma } = {}) {
   const part = (fn) => {
     try { return String(fn() ?? '') } catch { return '?' }
   }
@@ -41,6 +41,13 @@ export function eventKeyOf({ runtime, sandbox, channel, napcat } = {}) {
     pending,
     channelState,
     login,
+    // 注入端的起停不进 napcat 的 phase：切到 SnowLuma 后 napcat 可能一直停在
+    // 「没在跑」，只有这一项能反映「它到底起没起来、WebUI 能不能进」。
+    // 少了它，切模式之后面板要等兜底轮询才更新，看起来像「点了没反应」。
+    part(() => {
+      const state = snowluma?.snapshot?.() || {}
+      return [state.ok, state.running, state.webuiUp].map((v) => (v === undefined ? '' : String(v))).join(':')
+    }),
   ].join('|')
 }
 

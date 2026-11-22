@@ -76,17 +76,25 @@ export async function backfillMissed(input = {}) {
         continue
       }
       if (!event) continue
-      runtime.logEvent(event, { backfilled: true })
-      // 掉线期间漏掉的主人私聊不能只补进日志——主人会以为机器人装死。
-      // 回调在 claimMessage 之前跑，turn 才有机会认领这条并回复；
-      // 群消息仍然只补事实，不补回复。
-      if (typeof onRestored === 'function') {
-        try { await onRestored(event) } catch {}
-      }
+      // 先占坑，再落盘，最后回调。
+      //
+      // 老顺序是「落盘 → await onRestored → claim」，中间那个 await 会让出事件循环：
+      // 期间实时那条被投递进来，claim 还没占上，于是同一条消息入库两次
+      // （线上 events 里成对出现：一条 backfilled、一条实时，id 相邻）。
+      // 占坑失败说明它已经记过，直接跳过。
       if (messageId) {
         seen.add(messageId)
         // 让「重复投递」的闸门也知道这条已经记过：重连后协议端可能再推一遍
-        try { runtime.claimMessage?.(messageId) } catch {}
+        if (typeof runtime.claimMessage === 'function' && !runtime.claimMessage(messageId)) {
+          skipped += 1
+          continue
+        }
+      }
+      runtime.logEvent(event, { backfilled: true })
+      // 掉线期间漏掉的主人私聊不能只补进日志——主人会以为机器人装死。
+      // 群消息仍然只补事实，不补回复。
+      if (typeof onRestored === 'function') {
+        try { await onRestored(event) } catch {}
       }
       restored += 1
     }

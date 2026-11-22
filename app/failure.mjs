@@ -105,6 +105,15 @@ export const FAILURES = Object.freeze({
     hint: '看返回的具体原因；配置类去「设置」页，运行类去「诊断」页',
     retry: true,
   },
+  // 双后端之后新增：面板上 NapCat 的「启动/刷新二维码/重启」在 SnowLuma 模式下
+  // 不能执行 —— 它们会起一个 NapCat 去抢 3001，把正在用的注入端顶掉。
+  // 不单独登记的话会被降级成 INTERNAL，用户只看到「宿主这边出错了」，
+  // 完全不知道该先去切模式。
+  WRONG_BACKEND: {
+    message: '当前模式是 SnowLuma，这一组是 NapCat 的操作，没有执行',
+    hint: '到「设置」页的「QQ 连接 → 协议端」切回 NapCat 再点；SnowLuma 的接入在它自己的 WebUI 里做',
+    retry: false,
+  },
   // 说说（qzone.post）这四个码曾被 action.mjs 用到却没登记，
   // 全被 failure() 降级成 INTERNAL——用户只看到「宿主这边出错了」，
   // 明明是开关没开、今天发够了，却得去翻日志。

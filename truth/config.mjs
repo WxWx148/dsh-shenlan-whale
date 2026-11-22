@@ -48,14 +48,41 @@ export const DEFAULTS = Object.freeze({
   // QQ 通道
   channel: Object.freeze({
     enabled: true,
-    autoStartNapcat: false,
+    // 协议端不再由 Windows 启动项拉起（那个 .cmd 已删）。
+    // 现在由插件在启动时自己调：模式是哪个就拉起哪个，顺序与互斥由 applyBackend 统一负责，
+    // 关掉 DSH 也就等于关掉协议端 —— 不会再出现「宿主没开、协议端占着 3001 在跑」。
     napcatBat: 'E:\\深蓝鲸\\启动NapCat.bat',
+    // NapCat 装在哪（含 napcat.bat 的那个版本目录）。留空就按启动脚本里的 cd 路径找，
+    // 再找不到才去候选根里挑版本最大的一个。填了就只认它 —— 换盘之后
+    // 进程识别、二维码、onebot11_<QQ>.json 全都跟着这个目录走，不再认老位置。
+    napcatDir: '',
+    // 打开宿主时要不要顺手把当前协议端拉起来。
+    // 关掉 = 只连通道、不碰进程：开机后由你在面板里点「启动 SnowLuma / 启动 NapCat」。
+    // 有人不想一开 DSH 就让 QQ、注入端、协议端一起挤着启动（笔记本风扇立刻转起来）。
+    autoStartBackend: true,
     watchdogEnabled: false,
     // 掉线多久后重启协议端。默认 2 分钟，对齐参考实现（QQFish watchdog）：
     // 1 分钟太短，NapCat 自己还在重连；5 分钟又太慢，用户已经认定「它死了」。
     watchdogMinutes: 2,
     wsUrl: 'ws://127.0.0.1:3001',
     token: '',
+    // ── 双后端：NapCat 与 SnowLuma 二选一 ──────────────────────────
+    // 两个后端吐的都是标准 OneBot v11，通道层不需要认识它们是谁；差别只在
+    // 「谁去登录 QQ」：NapCat 自己登录（算一次新设备登录），SnowLuma 注入
+    // 已登录的桌面 QQ（借真人会话）。令牌是各自生成的，所以两个后端各存一份。
+    backend: 'napcat',
+    backends: Object.freeze({
+      // 留空 = 用下面的 wsUrl / token 兜底。老配置只有一个令牌，不必重填。
+      napcat: Object.freeze({ wsUrl: '', token: '' }),
+      snowluma: Object.freeze({ wsUrl: '', token: '' }),
+    }),
+    // SnowLuma 的安装目录与 WebUI 端口。留空由 candidates 自动找，
+    // 找不到时面板会列出试过哪些路径 —— 只说「没装」等于让人自己猜。
+    snowlumaDir: '',
+    snowlumaPort: 5099,
+    // 只在 SnowLuma 第一次初始化时生效（config/webui.json 已存在时它会被忽略）。
+    // 留空 = 沿用已有密码；第一次启动又不填，随机密码只会打印到终端，抓不到。
+    snowlumaPassword: '',
     selfId: '',
     // 模型一次最多生成多少 token。思考分片也算在里面：太小会出现
     // 「只想不说」——正文被思考挤没，用户看到「正在想」然后没做成。

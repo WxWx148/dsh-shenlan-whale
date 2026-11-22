@@ -448,6 +448,25 @@ function settingItemsOf({ config, groupId }) {
 /** 登录快照是同步缓存：面板每 5 秒重画一次，不能在这里发网络请求 */
 function loginSnapshot(runtime) {
   try {
+    // 两种模式的「连接状态」不是一回事，不能共用一套话：
+    //   NapCat 有登录阶段（等扫码 / 已扫码 / 掉线），二维码是它的核心；
+    //   SnowLuma **不登录** —— 它注入已经登录的桌面 QQ，只有「进程在不在、
+    //   WebUI 能不能进」。拿 NapCat 的阶段去描述它，面板会一直显示「没登录」，
+    //   而机器人其实好好在线 —— 用户就会去反复重启一个没坏的东西。
+    if (String(runtime?.config?.channel?.backend || '') === 'snowluma') {
+      const state = safeCall(() => runtime?.snowluma?.snapshot?.(), null) || {}
+      const up = state.webuiUp === true
+      return {
+        mode: 'snowluma',
+        online: up,
+        phase: up ? 'online' : (state.running === true ? 'starting' : 'off'),
+        phaseLabel: up ? 'SnowLuma 注入中' : (state.running === true ? 'SnowLuma 正在启动' : 'SnowLuma 没在跑'),
+        hint: up
+          ? '借已登录的桌面 QQ 收发；接入 QQ 进程与协议同意在它自己的 WebUI 里做'
+          : (state.error ? String(state.error).slice(0, 120) : '切到这个模式会自动拉起它，几秒后回来看'),
+        tone: up ? TONE.OK : TONE.WARN,
+      }
+    }
     return runtime?.napcat?.snapshot?.() || null
   } catch {
     return null
@@ -455,8 +474,12 @@ function loginSnapshot(runtime) {
 }
 
 /** 没有登录层时（旧调用方 / 测试）也能据二维码文件说一句实话 */
-function fallbackQr(config, now = Date.now()) {
-  const file = get(config, 'channel.qrcodePath') || path.join(homedir(), '.dsh', 'qq-fish', 'napcat', '4.18.41', 'napcat', 'cache', 'qrcode.png')
+function fallbackQr(config, now = Date.now(), installDir = '') {
+  // 三级回落：插件自己解析出的安装目录 → 配置的 napcatDir → 老位置。
+  // 老位置只在「什么都还没配」时才轮到：NapCat 已经装到 E 盘，
+  // `~/.dsh/qq-fish/napcat/4.18.41` 那个目录早被搬走删掉了，写死它等于永远指向空。
+  const base = String(installDir || '') || get(config, 'channel.napcatDir') || path.join(homedir(), '.dsh', 'qq-fish', 'napcat', '4.18.41')
+  const file = get(config, 'channel.qrcodePath') || path.join(base, 'napcat', 'cache', 'qrcode.png')
   let exists = false
   let at = 0
   try {
@@ -493,31 +516,64 @@ function fallbackQr(config, now = Date.now()) {
 export const CARD_PARTS = {
   connection(modules, ctx) {
     const { sections, status, summary, skillsView, chat, qq, config, runtime, login } = ctx
-    const qr = login?.qr || null
-    const waiting = login?.phase === 'waiting_qr' || login?.phase === 'scanned'
+    // 两个后端分开展示，不再揉成一句「连接状态」。
+    // 混在一起的实际后果：切到 SnowLuma 后，NapCat 的「等扫码」还挂在同一张卡上，
+    // 用户看到的是「它一直没登录」，而真正在跑的是另一套。
+    const backend = String(get(config, 'channel.backend') || 'napcat')
+    const snow = safeCall(() => runtime?.snowluma?.snapshot?.(), null) || {}
+    const snowUp = snow.webuiUp === true
+    const snowTone = snowUp ? TONE.OK : (snow.running === true ? TONE.WARN : TONE.IDLE)
+    const napcatInUse = backend === 'napcat'
+    const snowInUse = backend === 'snowluma'
     modules.push(
       {
         detail: 'connection.status',
-        label: '连接状态',
-        desc: login ? login.phaseLabel + ' · ' + login.hint : 'QQ 现在连没连上、二维码有没有生成',
+        label: '当前连接',
+        desc: login
+          ? login.phaseLabel + ' · ' + login.hint
+          : '通道在不在线、走的是哪个协议端',
         icon: 'plug',
         tone: login?.tone || TONE.IDLE,
-        badge: login?.phase === 'offline' ? '没登录' : waiting ? '待扫码' : '',
+        // 模式是这张卡最重要的信息：两个后端同时只能活一个，看不到就会去点错按钮
+        badge: napcatInUse ? 'NapCat' : 'SnowLuma',
+      },
+      {
+        detail: 'connection.napcat',
+        label: 'NapCat（自己登录）',
+        desc: napcatInUse
+          ? (login?.phaseLabel || '未连接') + ' · ' + (login?.hint || '')
+          : '当前没在用；切过来要重新扫码登录',
+        icon: 'key',
+        tone: napcatInUse ? (login?.tone || TONE.IDLE) : TONE.IDLE,
+        badge: napcatInUse ? '当前使用' : '',
+      },
+      {
+        detail: 'connection.snowluma',
+        label: 'SnowLuma（注入桌面 QQ）',
+        desc: snowUp
+          ? 'WebUI 在 127.0.0.1:' + (snow.port || 5099) + '，可进去接入 QQ 进程'
+          : snow.running === true
+            ? '进程在启动中，稍等再看'
+            : (snow.error ? String(snow.error).slice(0, 60) : '没在跑；点进去可以启动并打开 WebUI'),
+        icon: 'spark',
+        tone: snowInUse ? snowTone : TONE.IDLE,
+        badge: snowInUse ? '当前使用' : '',
       },
       {
         detail: 'connection.qr',
         label: '扫码登录',
-        desc: login?.qrSuppressed
-          ? '自动出码关着；点进去可以手动出码'
-          : qr?.exists
-            ? `二维码${qr.usable ? '已生成' : '可能过期'}（${qr.ageText}）；点进去看大图`
+        // SnowLuma 模式没有二维码这回事：它借的就是你已经登录好的桌面 QQ。
+        // 还摆一句「NapCat 登录二维码」会让人以为需要扫，扫了也没用。
+        desc: snowInUse
+          ? '这个模式不用扫码：注入的是你已登录的桌面 QQ；要扫码登录请切回 NapCat'
+          : login?.qrSuppressed
+            ? '自动出码关着；点进去可以手动出码'
             : 'NapCat 登录二维码；刷新可换一张',
         icon: 'chat',
-        tone: waiting ? TONE.WARN : TONE.IDLE,
-        badge: waiting ? '待扫码' : '',
+        tone: TONE.IDLE,
       },
       { detail: 'connection.groups', label: '群列表', desc: '自动列出机器人加入的群，可直接看群号', icon: 'grid' },
-      { detail: 'settings.channel', label: '连接设置', desc: 'OneBot 地址、令牌、QQ 号、登录方式、开机自启', icon: 'sliders' },
+      { detail: 'settings.channel', label: '连接设置', desc: '通用设置；NapCat 与 SnowLuma 各有独立一组', icon: 'sliders' },
     )
   },
 
@@ -1779,41 +1835,29 @@ export function detailView(input = {}) {
       now: at,
     })
     const enabled = get(config, 'channel.enabled') !== false
-    const info = login
     const online = state === 'online'
-    const mode = info?.mode || get(config, 'channel.login.mode') || 'ticket'
-    const modeLabel = info?.modeLabel || { ticket: '票据', password: '密码', qr: '扫码' }[mode] || mode
-    const qr = info?.qr || fallbackQr(config, at)
-    const phase = info?.phase || (online ? 'online' : enabled ? 'unknown' : 'off')
+    const backend = String(get(config, 'channel.backend') || 'napcat')
+    const isSnow = backend === 'snowluma'
     const lastInboundAt = Number(channel?.lastInboundAt) || 0
-    const methodHint =
-      mode === 'ticket'
-        ? '优先用协议端已登录的票据；扫过一次之后不再扫'
-        : mode === 'password'
-          ? info?.warnings?.length
-            ? info.warnings[0] + '；去「连接设置」补密码，或改用扫码'
-            : '票据失效时用密码兜底；密码只留在本机，不回显'
-          : '每一次都扫码；适合临时登录，或者票据怎么都过不去'
-    const actions = []
-    if (!online && enabled) {
-      if (['starting', 'offline', 'unknown', 'not_ready'].includes(phase)) {
-        actions.push({ action: 'login-start', actionLabel: '启动协议端' })
-      }
-      actions.push({ action: 'login-retry', actionLabel: '再试一次' })
-      if (['waiting_qr', 'scanned', 'generating_qr'].includes(phase)) {
-        actions.push({ action: 'login-refresh', actionLabel: '刷新二维码' })
-      } else {
-        actions.push({ action: 'login-qr', actionLabel: '改用扫码' })
-      }
-    }
     const rows = [
       {
         id: 'state',
-        title: '登录状态',
-        meta: enabled ? info?.phaseLabel || face.label : '已关闭',
-        desc: enabled ? info?.hint || face.hint : '通道开关关着，去「连接设置」打开',
-        tone: enabled ? info?.tone || face.tone : TONE.IDLE,
-        actions,
+        title: '通道',
+        meta: enabled ? face.label : '已关闭',
+        desc: enabled ? face.hint : '通道开关关着，去「连接设置」打开',
+        tone: enabled ? face.tone : TONE.IDLE,
+      },
+      {
+        id: 'backend',
+        title: '当前协议端',
+        meta: isSnow ? 'SnowLuma（注入桌面 QQ）' : 'NapCat（自己登录）',
+        desc: '两个后端都占 3001，同一时间只能开一个。切换会先停掉另一个、再起这个，然后自动重连；另一套的登录态不会跟着过来。',
+        tone: TONE.OK,
+        // 切换按钮就放在这一行：会来这里的人，十有八九是想换一种连法
+        actions: [{
+          action: isSnow ? 'backend-napcat' : 'backend-snowluma',
+          actionLabel: isSnow ? '切到 NapCat' : '切到 SnowLuma',
+        }],
       },
       {
         id: 'lastInbound',
@@ -1821,15 +1865,8 @@ export function detailView(input = {}) {
         meta: lastInboundAt ? agoText(lastInboundAt, at) : '还没收到过',
         desc: lastInboundAt
           ? '心跳在线只说明连接还在；这个时间才是真正收到 QQ 消息的时间。长时间不动说明入站可能卡住。'
-          : '通道在线但一条消息都还没收到；先确认聊天对象是这个机器人 QQ，再重启/重新登录 NapCat。',
+          : '通道在线但一条消息都还没收到；先确认聊天对象是这个机器人 QQ，再去对应后端那一块看登录/接入。',
         tone: online && (!lastInboundAt || at - lastInboundAt > 30 * 60_000) ? TONE.WARN : TONE.IDLE,
-      },
-      {
-        id: 'method',
-        title: '登录方式',
-        meta: modeLabel,
-        desc: methodHint,
-        open: 'settings.channel',
       },
       {
         id: 'self',
@@ -1856,6 +1893,96 @@ export function detailView(input = {}) {
           ? [{ action: 'qzone-post', actionLabel: '写一条' }]
           : [],
       },
+      { id: 'edit', title: '改连接设置', meta: '通用设置 + 两个后端各自一组', desc: '点这一行进设置', open: 'settings.channel' },
+    ]
+    return {
+      ...base,
+      kind: 'rows',
+      title: '当前连接',
+      subtitle: '两个协议端分开看：下面「QQ 连接」页各有独立一块，互不干扰',
+      rows,
+      note: '密码和令牌只留在本机 config.json；日志与面板都不会回显原值。',
+      empty: '没有连接信息',
+    }
+  }
+
+  // NapCat 这一块：它自己登录，所以有登录阶段与二维码。
+  // 状态必须**直接问 napcat**，不能复用 login：SnowLuma 模式下 login 是注入端那份，
+  // 拿它当 NapCat 的状态会显示「已在线」，而 NapCat 其实根本没启动。
+  if (key === 'connection.napcat') {
+    const info = safeCall(() => runtime?.napcat?.snapshot?.(), null) || null
+    // 它装在哪个盘是可以变的（配置的 napcatDir 说了算），面板得把这件事实摆出来：
+    // 换过目录却仍然显示老路径，用户会以为「搬了没用」。
+    const install = safeCall(() => runtime?.napcat?.install?.(), null) || null
+    const installDir = String(install?.dir || '')
+    const inUse = String(get(config, 'channel.backend') || 'napcat') === 'napcat'
+    const enabled = get(config, 'channel.enabled') !== false
+    const online = info?.online === true
+    // 判「进程在不在」只能看它自己可达不可达；online 是通道状态，
+    // 双后端下那条通道可能连着 SnowLuma。
+    const napRunning = info?.reachable === true
+    const phase = info?.phase || (online ? 'online' : 'unknown')
+    const qr = info?.qr || fallbackQr(config, at, installDir)
+    const mode = info?.mode || get(config, 'channel.login.mode') || 'ticket'
+    const modeLabel = info?.modeLabel || { ticket: '票据', password: '密码', qr: '扫码' }[mode] || mode
+    const methodHint =
+      mode === 'ticket'
+        ? '优先用协议端已登录的票据；扫过一次之后不再扫'
+        : mode === 'password'
+          ? info?.warnings?.length
+            ? info.warnings[0] + '；去「设置 → NapCat」补密码，或改用扫码'
+            : '票据失效时用密码兜底；密码只留在本机，不回显'
+          : '每一次都扫码；适合临时登录，或者票据怎么都过不去'
+    const actions = []
+    if (inUse && enabled && !online) {
+      if (['starting', 'offline', 'unknown', 'not_ready'].includes(phase)) {
+        actions.push({ action: 'login-start', actionLabel: '启动协议端' })
+      }
+      actions.push({ action: 'login-retry', actionLabel: '再试一次' })
+      if (['waiting_qr', 'scanned', 'generating_qr'].includes(phase)) {
+        actions.push({ action: 'login-refresh', actionLabel: '刷新二维码' })
+      } else {
+        actions.push({ action: 'login-qr', actionLabel: '改用扫码' })
+      }
+    }
+    const rows = [
+      {
+        id: 'use',
+        title: '模式',
+        meta: inUse ? '当前使用' : '没在用',
+        desc: inUse
+          ? '现在连的就是它：协议端自己登录 QQ'
+          : '切过来等于让 NapCat 自己再登一次 QQ（要扫码或票据），和 SnowLuma 借会话不是一回事',
+        tone: inUse ? TONE.OK : TONE.IDLE,
+        actions: inUse ? [] : [{ action: 'backend-napcat', actionLabel: '切到 NapCat' }],
+      },
+      {
+        id: 'proc',
+        title: 'NapCat 进程',
+        meta: napRunning ? '在跑' : '没在跑',
+        desc: napRunning
+          ? '协议端进程活着；登没登录看下面「登录状态」那一行'
+          : '关机重启之后它不会自己出现：点右边就能拉起（等价于双击 E 盘的启动脚本，但不弹黑窗口）',
+        tone: napRunning ? TONE.OK : TONE.WARN,
+        actions: napRunning ? [] : [{ action: 'backend-napcat-start', actionLabel: '启动 NapCat' }],
+      },
+      {
+        id: 'state',
+        title: '登录状态',
+        meta: enabled ? (info?.phaseLabel || '未知') : '通道已关闭',
+        desc: enabled
+          ? (info?.hint || '问不到登录阶段；点「启动协议端」，或进它的 WebUI 看')
+          : '通道开关关着，去「设置 → QQ 连接」打开',
+        tone: enabled ? (info?.tone || TONE.IDLE) : TONE.IDLE,
+        actions,
+      },
+      {
+        id: 'method',
+        title: '登录方式',
+        meta: modeLabel,
+        desc: methodHint,
+        open: 'settings.napcat',
+      },
       {
         id: 'qr',
         title: '登录二维码',
@@ -1870,6 +1997,30 @@ export function detailView(input = {}) {
         tone: qr.exists && qr.usable ? TONE.OK : TONE.WARN,
         open: qr.exists ? 'connection.qr' : undefined,
       },
+      {
+        id: 'webui',
+        title: 'NapCat WebUI',
+        meta: '127.0.0.1:6099',
+        desc: '扫码、改登录方式、看它自己的日志都在这个页面里。点下面按钮会先确保进程在跑，再打开浏览器；进程没起来就开页面，只会看到「无法访问」。',
+        actions: [{ action: 'backend-napcat-webui', actionLabel: '启动并打开 WebUI' }],
+      },
+      {
+        id: 'dir',
+        title: '安装目录',
+        meta: installDir || '没找到',
+        desc: installDir
+          ? '插件按它找进程、找二维码、找 onebot11_<QQ>.json；NapCat 换了盘只认这里，不再认老位置。'
+          : '认不出它装在哪：设置里填「NapCat 安装目录」，或者让启动脚本里写明 cd 路径。',
+        tone: installDir ? TONE.IDLE : TONE.WARN,
+        open: 'settings.napcat',
+      },
+      {
+        id: 'launcher',
+        title: '启动脚本',
+        meta: String(get(config, 'channel.napcatBat') || '未填'),
+        desc: '插件靠它找到 NapCat 装在哪。开机由插件自己拉起（模式是哪个就起哪个），不再写 Windows 启动项。',
+        open: 'settings.napcat',
+      },
     ]
     if (info?.lastAttempt?.message) {
       rows.push({
@@ -1880,21 +2031,153 @@ export function detailView(input = {}) {
         tone: info.lastAttempt.ok ? TONE.OK : TONE.BAD,
       })
     }
-    rows.push({ id: 'edit', title: '改连接设置', meta: '地址 / 令牌 / 登录方式 / 开关', desc: '点这一行进设置', open: 'settings.channel' })
     return {
       ...base,
       kind: 'rows',
-      title: 'QQ 连接状态',
-      subtitle: '登录方式与自动出码改完立即生效；下面每一步都能点',
+      title: 'NapCat（自己登录）',
+      subtitle: '协议端自己用账号/票据/扫码登录 QQ —— 对 QQ 来说算一次新设备登录',
       rows,
       note: '密码和令牌只留在本机 config.json；日志与面板都不会回显原值。',
-      empty: '没有连接信息',
+      empty: '没有 NapCat 状态',
+    }
+  }
+
+  // SnowLuma 这一块：它不登录，只有「进程在不在、WebUI 能不能进」。
+  if (key === 'connection.snowluma') {
+    const snow = safeCall(() => runtime?.snowluma?.snapshot?.(), null) || {}
+    const diag = safeCall(() => runtime?.snowluma?.diagnose?.(), null) || { hints: [] }
+    // 没在跑的时候没人调 poll，快照会停在初始值：目录与 native 要直接看盘，
+    // 否则「注入组件」会被显示成「没找到 native/」，其实那个目录里明明有。
+    const dirInfo = safeCall(() => runtime?.snowluma?.inspect?.(), null) || {}
+    const inUse = String(get(config, 'channel.backend') || 'napcat') === 'snowluma'
+    const up = snow.webuiUp === true
+    const port = Number(snow.port) || Number(get(config, 'channel.snowlumaPort')) || 5099
+    const hints = (diag.hints || []).map((one) => String(one).trim()).filter(Boolean)
+    // 它一打开就是个「输入访问令牌」的框，而设置页里这份密码只显示成「已配置」，
+    // 用户根本没处抄。这里直接给明文 + 复制按钮，并顺手核对它现在还能不能用。
+    const login = safeCall(() => runtime?.snowluma?.webuiLogin?.(), null) || {}
+    const password = String(login.password || '')
+    // 真实接入状态：进程活着 ≠ 接上了 QQ。这两件事以前在面板上被写成一件，
+    // 于是「QQ 重启过、注入丢了」表现成「它明明在跑却不回消息」。
+    const link = safeCall(() => runtime?.snowluma?.linkSnapshot?.(), null) || null
+    const qq = link && link.ok ? link.qq : null
+    const attachMeta = !link
+      ? '启动后自动读'
+      : !link.ok
+        ? '问不到'
+        : qq?.loggedIn
+          ? '已接入 ' + (qq.uin || '')
+          : qq?.injected
+            ? '注入中…' + (qq.status ? '（' + qq.status + '）' : '')
+            : qq?.pid
+              ? '未接入'
+              : '桌面 QQ 没在跑'
+    const attachDesc = !link
+      ? '这一项要问它自己的 WebUI 才知道，所以得先让它起来：点上面「启动 SnowLuma」，起来后会自动读。'
+      : !link.ok
+        ? String(link.error || '问不到接入状态') + '；去设置里确认 WebUI 密码填的是它现在那一份'
+        : qq?.loggedIn
+          ? '它现在借的就是你桌面上这个 QQ：消息走真人会话，不额外登录。'
+          : qq?.injected
+            ? '注入模块已经挂上，正在连 QQ 内核；十几秒内要么变成「已接入」，要么报错写在这里。'
+            : qq?.pid
+              ? '注入没挂上 —— 这一条就是「它在跑却不回消息」的原因。点右边的按钮，等价于你去 WebUI 点「接入 QQ 进程」。'
+              : '先把桌面 QQ 打开并登录，再回来点接入；QQ 没开的时候注入无处可挂。'
+    const clients = Number(link?.clients) || 0
+    const rows = [
+      {
+        id: 'use',
+        title: '模式',
+        meta: inUse ? '当前使用' : '没在用',
+        desc: inUse
+          ? '现在连的就是它：消息借你已登录的桌面 QQ 收发，不额外发起 QQ 登录'
+          : '切过来不会重新登录 QQ：它注入的是你已经登录的桌面 QQ',
+        tone: inUse ? TONE.OK : TONE.IDLE,
+        actions: inUse ? [] : [{ action: 'backend-snowluma', actionLabel: '切到 SnowLuma' }],
+      },
+      {
+        id: 'process',
+        title: 'SnowLuma 进程',
+        meta: snow.running === true ? '在跑' : '没在跑',
+        desc: snow.running === true
+          ? '只说明它自己活着；接没接上 QQ 看下面那一行 —— 这两件事分开报，才不会把「不回消息」错报成「一切正常」。'
+          : (snow.error || '关机重启之后它不会自己出现：点右边拉起它，第一次启动还要在它的 WebUI 里同意协议'),
+        tone: snow.running === true ? TONE.OK : TONE.WARN,
+        actions: snow.running === true ? [] : [{ action: 'backend-snowluma-start', actionLabel: '启动 SnowLuma' }],
+      },
+      {
+        id: 'attach',
+        title: '接入 QQ 进程',
+        meta: attachMeta,
+        desc: attachDesc,
+        tone: qq?.loggedIn ? TONE.OK : (qq?.injected ? TONE.IDLE : TONE.WARN),
+        actions: qq?.pid && !qq.loggedIn ? [{ action: 'backend-snowluma-attach', actionLabel: '接入 QQ 进程' }] : [],
+      },
+      {
+        id: 'clients',
+        title: 'OneBot 连接',
+        meta: clients > 0 ? clients + ' 个客户端' : '没有客户端连上',
+        desc: clients > 0
+          ? '它的 3001 服务端上确实挂着客户端 —— 这一条为真才谈得上收发消息。'
+          : '服务端上一个人都没有：注入没成功、或者插件这一侧还没连上。通道页会显示是不是在线。',
+        tone: clients > 0 ? TONE.OK : TONE.WARN,
+      },
+      {
+        id: 'webui',
+        title: 'SnowLuma WebUI',
+        meta: up ? '127.0.0.1:' + port : '没在监听',
+        desc: '「接入 QQ 进程」、同意用户协议、配 OneBot 服务端都在这个页面里做完；插件只负责起停进程，替不了这几步。',
+        tone: up ? TONE.OK : TONE.WARN,
+        actions: [{ action: 'backend-snowluma-webui', actionLabel: '启动并打开 WebUI' }],
+      },
+      {
+        id: 'pass',
+        title: 'WebUI 登录密码',
+        meta: password || '设置里没填',
+        desc: (password ? '就是它打开后那个「输入访问令牌」的框要填的东西。' : '') + (login.message || ''),
+        value: password,
+        tone: login.state === 'match' || login.state === 'not-initialized' ? TONE.OK : TONE.WARN,
+        actions: password ? [{ action: 'copy-webui-pass', actionLabel: '复制密码' }] : [],
+      },
+      {
+        id: 'dir',
+        title: '安装目录',
+        meta: snow.dir || dirInfo.dir || String(get(config, 'channel.snowlumaDir') || '自动查找'),
+        desc: '里面有入口文件与自带运行时。填错了插件不会偷偷换别的目录，会直接说哪些路径试过。',
+        open: 'settings.snowluma',
+      },
+      {
+        id: 'native',
+        title: '注入组件',
+        meta: (snow.native || dirInfo.native) ? '原生组件在' : '没找到 native/',
+        desc: (snow.native || dirInfo.native)
+          ? '注入靠它，位置在安装目录的 native/ 下；QQ 大版本升级后可能要换新版'
+          : 'lite 版没有原生注入组件，注入不了桌面 QQ。请换成完整版发行包。',
+        tone: (snow.native || dirInfo.native) ? TONE.IDLE : TONE.WARN,
+      },
+      {
+        id: 'hint',
+        title: '下一步',
+        meta: '按这里做',
+        desc: hints.join('；') || '切到 SnowLuma 后会自动拉起它，几秒后回来看这一页',
+      },
+    ]
+    return {
+      ...base,
+      kind: 'rows',
+      title: 'SnowLuma（注入桌面 QQ）',
+      subtitle: '不发起新的 QQ 登录，借你已经登录的桌面 QQ 收发消息',
+      rows,
+      note: '它的 WebUI 只监听本机 127.0.0.1；协议同意与注入是它自己的事，插件不代劳。',
+      empty: '没有 SnowLuma 状态',
     }
   }
 
   if (key === 'connection.qr') {
     const info = login
-    const qr = info?.qr || fallbackQr(config, at)
+    // 二维码文件在安装目录下；这里没有 napcat 卡片那份 install 变量，单独取一次
+    const installInfo = safeCall(() => runtime?.napcat?.install?.(), null) || null
+    const qr = info?.qr || fallbackQr(config, at, String(installInfo?.dir || ''))
     const online = info?.online === true
     const srcBase = qr.src || assetUrl('napcat/qr')
     return {

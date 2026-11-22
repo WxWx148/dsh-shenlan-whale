@@ -21,6 +21,7 @@ import {
   napcatHash,
   passwordDigest,
   planLogin,
+  processQuery,
   qrPathOf,
   resolveInstall,
   uinFromLauncher,
@@ -100,12 +101,51 @@ await check('QQ 号能从启动脚本里认出来（老配置只写了 -q）', (
   assert.equal(plan.ok, true)
 })
 
+await check('通道在线但 NapCat 够不着：不许报「在线」（双后端下通道可能连着 SnowLuma）', () => {
+  const ghost = describeLogin({ mode: 'ticket', autoQr: true, channelState: 'online', reachable: false, plan: { ok: true } })
+  assert.equal(ghost.online, false, '通道是通的，但 NapCat 根本没跑')
+  assert.notEqual(ghost.phase, 'online')
+  const real = describeLogin({ mode: 'ticket', autoQr: true, channelState: 'online', reachable: true, plan: { ok: true } })
+  assert.equal(real.online, true)
+  assert.equal(real.phase, 'online')
+})
+
 await check('安装目录：从启动脚本的 cd /d 认，认不出就返回空而不是瞎猜', () => {
   assert.equal(installFromLauncher(LAUNCHER), '%USERPROFILE%\\.dsh\\qq-fish\\napcat\\4.18.41')
   assert.equal(installFromLauncher('@echo off\r\ncall somewhere\\napcat.bat'), '')
-  const missing = resolveInstall({ launcherPath: path.join(tmpdir(), 'no-such-launcher-' + Date.now() + '.bat'), home: path.join(tmpdir(), 'no-such-home-' + Date.now()) })
+  // roots: [] 是必须的：不传就会去扫本机真实目录，用例结果会随「这台机器装没装 NapCat」变
+  const missing = resolveInstall({ launcherPath: path.join(tmpdir(), 'no-such-launcher-' + Date.now() + '.bat'), home: path.join(tmpdir(), 'no-such-home-' + Date.now()), roots: [] })
   assert.equal(missing.ok, false)
   assert.match(missing.error, /找不到 NapCat/)
+})
+
+await check('安装目录：配置里填了就只认它，填错要说清楚（不许悄悄换一个）', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'sl-napcat-'))
+  try {
+    const dir = path.join(root, '4.18.41')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(path.join(dir, 'napcat.bat'), '@echo off\r\n', 'utf8')
+    const hit = resolveInstall({ dir, roots: [] })
+    assert.equal(hit.ok, true)
+    assert.equal(hit.dir, dir)
+    assert.equal(hit.source, 'config')
+
+    const miss = resolveInstall({ dir: path.join(root, 'nope'), roots: [root] })
+    assert.equal(miss.ok, false, '填错了不能因为「别处有一份」就当没事')
+    assert.match(miss.error, /没有 napcat\.bat/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+await check('认进程按「它自己的安装目录」，不再写死 qq-fish', () => {
+  const dir = 'E:\\深蓝QQ桥\\vendor\\napcat\\4.18.41'
+  const cmd = processQuery(dir)
+  assert.ok(cmd.includes(dir), '命令里必须出现它自己的目录')
+  assert.doesNotMatch(cmd, /qq-fish/, '装到别的盘就认不出，是从前写死旧路径留下的病')
+  assert.match(cmd, /napcat\\\.mjs\|index\\\.js/)
+  // 路径里万一有单引号，要按 PowerShell 的规矩变成两个，否则命令从那里被截断
+  assert.ok(processQuery("C:\\a'b\\napcat").includes("a''b"))
 })
 
 await check('二维码路径跟着安装目录走，不再把版本号写死在两处', () => {
@@ -366,17 +406,22 @@ await check('在线时不启动协议端；通道关着时也不启动', async (
   assert.equal(spawned, 0)
 })
 
-await check('开机自启关着：开机时不替用户拉进程', async () => {
-  let spawned = 0
+await check('开机不再问「自启开关」：reason=boot 和手动走同一条路', async () => {
+  // Windows 启动项那套已经删了，开机拉起由插件自己在 index.js 里调。
+  // 所以 ensure({reason:'boot'}) 不该再被「开机自启关着」拦住 —— 那个开关已经不存在，
+  // 再留着 skip 分支就等于「开机什么都不做」，而面板上却显示「已启动」。
+  //
+  // 这个用例只钉「别又冒出 autostart-off」：WebUI 能应答时 ensure 直接回「在跑」，
+  // 不该 spawn（那是另一个用例管的）；但**绝不能**再以「自启关着」为理由什么都不做。
   const login = new NapCatLogin({
     config: configOf(),
     channel: { state: () => 'offline' },
     fetch: fakeFetch(),
-    spawn: () => { spawned += 1; return { unref() {} } },
+    spawn: () => ({ unref() {} }),
   })
   const result = await login.ensure({ reason: 'boot' })
-  assert.equal(result.skipped, 'autostart-off')
-  assert.equal(spawned, 0)
+  assert.notEqual(result.skipped, 'autostart-off')
+  assert.equal(result.ok, true)
 })
 
 console.log(`\n${failed.length ? '✗' : '✓'} 登录层用例：${passed} 项通过`)

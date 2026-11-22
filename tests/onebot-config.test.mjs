@@ -31,7 +31,7 @@ function check(name, fn) {
 
 const WS = 'ws://127.0.0.1:3001'
 const TOKEN = 'aaeec76b4f3a4260366d54bbf16f5de6'
-const NEW_QQ = '1778404529'
+const NEW_QQ = '500000001'
 
 /** 造一个假安装目录：<tmp>/config/onebot11.json（模板）+ <tmp>/napcat/config/ */
 function makeInstall() {
@@ -125,8 +125,8 @@ check('没填 QQ 号 / 找不到安装目录：不动手，也不报成功', () 
 
 check('号里夹了空格/非数字：按纯数字取文件名', () => {
   const root = install()
-  const out = ensureOneBotServer({ install: root, uin: ' 1778404529 ', wsUrl: WS, token: TOKEN })
-  assert.match(out.path, /onebot11_1778404529\.json$/)
+  const out = ensureOneBotServer({ install: root, uin: ' 500000001 ', wsUrl: WS, token: TOKEN })
+  assert.match(out.path, /onebot11_500000001\.json$/)
 })
 
 for (const dir of dirs) rmSync(dir, { recursive: true, force: true })

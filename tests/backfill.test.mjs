@@ -157,6 +157,31 @@ await check('补回的记录不进重复闸门：turn 才认领得到要回复�
   assert.equal(runtime.claimMessage('m-normal'), false, '正常落盘的仍算见过，重复投递照旧拦住')
 })
 
+await check('补回先占坑再落盘：await 期间实时那条会被认作重复', async () => {
+  // 老顺序是「落盘 → await onRestored → claim」。await 让出事件循环时，
+  // 实时那条同 messageId 的投递抢进来，claim 还没占上 → 同一条入库两次
+  // （线上 events 里成对出现：一条 backfilled、一条实时，id 相邻）。
+  const { runtime } = open()
+  // 得先有这条会话的历史，pickConversations 才挑得到它
+  seed(runtime, { text: '掉线前的话', messageId: 'm-before', at: BASE - 90_000 })
+  const channel = {
+    getHistory: async () => [item({ messageId: 'm-race', at: BASE - 30_000, text: '掉线时说的' })],
+  }
+  let raced = null
+  const result = await backfillMissed({
+    runtime,
+    channel,
+    since: BASE - 60_000,
+    until: BASE,
+    now: BASE,
+    onRestored: async (event) => {
+      raced = runtime.claimMessage(String(event.payload?.messageId || ''))
+    },
+  })
+  assert.equal(result.restored, 1)
+  assert.equal(raced, false, '补回已经占了坑，实时那条必须被判重复，不能再入库一次')
+})
+
 for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
 
 console.log(`\n${failed.length ? '✗' : '✓'} 掉线补回用例：${passed} 项通过`)

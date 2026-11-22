@@ -10,10 +10,10 @@
  * 少一个能力最坏是「不能用」，插件崩了是「整个应用打不开」——两害相权，宁可少能力。
  */
 
-import { cpSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, readFileSync, statSync, unlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 import path from 'node:path'
 
@@ -45,7 +45,7 @@ import { searchWebDetailed, readWeb, configureNet, netStatus } from './ability/i
 import { runActivityStep } from './life/index.mjs'
 import { activitySpend } from './life/index.mjs'
 import { createHostRunner, resolveModel, workspaceOf } from './app/index.mjs'
-import { OneBotChannel, NapCatLogin, backfillMissed, requestKind } from './channel/index.mjs'
+import { OneBotChannel, NapCatLogin, SnowLumaRunner, backfillMissed, requestKind, backendOf, activeEndpoint, BACKEND_IDS, watchdogPolicy } from './channel/index.mjs'
 import { attachImages, pruneMedia } from './ability/index.mjs'
 import { createTicker } from './base/ticker.mjs'
 import { writeJson } from './base/core.mjs'
@@ -267,12 +267,24 @@ export function apply(ctx) {
   // 判据只能用 messageId：内容相同不代表重复（人真的会连说两句一样的话）。
   const seenInbound = new Map()
   const INBOUND_TTL_MS = 300_000
+  // 全量遍历 2000 条是 O(n)，放在「每条消息」里做就是白烧 CPU：几十个群刷起来时
+  // 光清理就能占住主线程。改成最多每 30 秒扫一次 —— TTL 是 5 分钟，
+  // 晚半分钟清理不会让任何一条重复消息蒙混过关。
+  const INBOUND_SWEEP_MS = 30_000
+  let seenInboundSweptAt = 0
   const isRepeatInbound = (raw) => {
-    const mid = String(raw?.payload?.messageId || '')
+    // 通道的 raw 把 messageId 放在**顶层**（channel/onebot.mjs 的 toRaw），payload 里没有。
+    // 老代码只读 payload.messageId，于是这里永远拿到空串、永远 return false ——
+    // 这层去重从上线起就没生效过：线上 1821 个 messageId 里有 178 个重复入库。
+    // 两个位置都读：通道可能变，但这两处至少有一处是真的。
+    const mid = String(raw?.payload?.messageId || raw?.messageId || '')
     if (!mid) return false
     const at = Date.now()
-    for (const [key, ts] of seenInbound) {
-      if (at - ts > INBOUND_TTL_MS) seenInbound.delete(key)
+    if (at - seenInboundSweptAt >= INBOUND_SWEEP_MS) {
+      seenInboundSweptAt = at
+      for (const [key, ts] of seenInbound) {
+        if (at - ts > INBOUND_TTL_MS) seenInbound.delete(key)
+      }
     }
     const key = `${raw?.conversation || ''}|${mid}`
     if (seenInbound.has(key)) return true
@@ -683,9 +695,276 @@ export function apply(ctx) {
   // 登录层：把「登录方式 / 自动出码」变成真的能执行的东西。
   // 它只负责 NapCat 的启动、登录阶段与重试；收发仍然只走 channel。
   const napcat = new NapCatLogin({ config: runtime.config, channel, log, dir })
+  // 注入端：SnowLuma 不登录，它只把原生模块注入**已经登录的桌面 QQ**，
+  // 借真人会话收发。所以这里没有登录方式、没有二维码，只有起停与探活。
+  // 两个后端都占 3001，谁先起来谁占着 —— 互斥靠端口本身，不另造开关。
+  const snowluma = new SnowLumaRunner({ config: runtime.config, log })
   // 面板视图是同步的，从这里读登录快照；不要在 panel-view 里发请求。
   runtime.napcat = napcat
-  // 先建通道再建工具表：发表情、@人、看头像这些工具需要通道，
+  runtime.snowluma = snowluma
+
+  /**
+   * 起当前后端 / 切后端的**唯一实现**。启动、切模式、看门狗都走这里，
+   * 免得三处各写一套顺序（写得不一样的时候，问题只在某一条路上出现，最难查）。
+   *
+   * 顺序不能改：先停旧的 → 再起新的 → 最后重连。
+   * 两个后端都监听同一个 3001，端口本身就是互斥锁；反过来先起新的，
+   * 表现是「新的起不来（端口被占）、旧的又被顶掉」，两边都不通。
+   *
+   * @param {{backend?:string, why?:string}} [options]
+   */
+  const applyBackend = async (options = {}) => {
+    const why = String(options.why || 'switch')
+    const target = BACKEND_IDS.includes(options.backend) ? options.backend : backendOf(runtime.config)
+    const result = { ok: true, backend: target, stopped: '', started: '', message: '', error: '', warning: '' }
+    if (target === 'snowluma') {
+      // 先让 NapCat 退干净。它不退，3001 就还是它占着，注入端起不来。
+      const killed = await napcat.kill()
+      result.stopped = killed.ok ? 'napcat' : 'napcat: 没停干净'
+      if (!killed.ok) {
+        result.ok = false
+        result.error = killed.error || 'NapCat 没停掉'
+      }
+      const up = await snowluma.ensure({ reason: why })
+      result.started = up.ok ? 'snowluma' : 'snowluma: 没就绪'
+      if (up.ok) result.message = String(up.message || '')
+      else {
+        result.ok = false
+        result.error = String(up.error || result.error || '')
+      }
+    } else {
+      const stopped = await snowluma.stop()
+      result.stopped = stopped.ok ? 'snowluma' : 'snowluma: 没停干净'
+      const up = await napcat.ensure({ reason: why })
+      result.started = up.ok ? 'napcat' : 'napcat: 没起来'
+      result.message = String(up.message || '')
+      // skipped 是「按规矩没动手」（比如开机自启关着），不算失败
+      if (up.ok === false && !up.skipped) {
+        result.ok = false
+        result.error = String(up.error || up.message || '')
+      }
+    }
+    // 令牌也顺手核对：切到某个后端却没填它那份令牌时，连上去会被直接拒，
+    // 表现和「地址填错了」一模一样。把这句话提前说出来，省得去翻两个后端的配置。
+    const endpoint = activeEndpoint(runtime.config)
+    if (endpoint.inherited.token) {
+      result.warning = target === 'snowluma'
+        ? 'SnowLuma 令牌没填，正在用兜底令牌；两家令牌不一样，连不上就去设置里填它 WebUI 里那份'
+        : 'NapCat 令牌没填，正在用兜底令牌'
+    }
+    return result
+  }
+
+  /** 用系统默认浏览器打开一个本机地址。只开 127.0.0.1，不接受外部传入的域名。 */
+  function openExternal(url) {
+    const target = String(url || '')
+    if (!/^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:[/?#]|$)/.test(target)) {
+      return { ok: false, error: '只允许打开本机地址' }
+    }
+    try {
+      const command = process.platform === 'win32' ? 'cmd' : process.platform === 'darwin' ? 'open' : 'xdg-open'
+      const args = process.platform === 'win32' ? ['/c', 'start', '', target] : [target]
+      const child = spawn(command, args, { detached: true, stdio: 'ignore', windowsHide: true })
+      child.unref()
+      return { ok: true }
+    } catch (error) {
+      return { ok: false, error: String(error?.message || error) }
+    }
+  }
+
+  /**
+   * 把一段文本写进系统剪贴板，返回 {ok} 或 {ok:false,error}。
+   *
+   * 为什么放在后端而不是面板里做：宿主内嵌页拿不拿得到 `navigator.clipboard`
+   * 看它自己的权限，失败时前端只能干瞪眼；这里在本机写，成没成能如实回给界面。
+   * Windows 走 clip.exe（毫秒级）；中文这类非 ASCII 会被它的代码页弄乱，
+   * 所以那种情况退回 PowerShell 的 Set-Clipboard。
+   */
+  async function clipboardWrite(value) {
+    const text = String(value || '')
+    if (!text) return { ok: false, error: '没有可复制的内容' }
+    const ascii = /^[\x20-\x7e\r\n\t]*$/.test(text)
+    let command = ''
+    let args = []
+    if (process.platform === 'win32') {
+      const root = process.env.SystemRoot || process.env.windir || 'C:\\Windows'
+      command = ascii ? path.join(root, 'System32', 'clip.exe') : 'powershell.exe'
+      if (!ascii) args = ['-NoProfile', '-NonInteractive', '-Command', 'Set-Clipboard -Value $env:SHENLAN_CLIP']
+    } else if (process.platform === 'darwin') {
+      command = 'pbcopy'
+    } else {
+      command = 'xclip'
+      args = ['-selection', 'clipboard']
+    }
+    const ok = await new Promise((resolve) => {
+      try {
+        const child = spawn(command, args, {
+          stdio: ['pipe', 'ignore', 'ignore'],
+          windowsHide: true,
+          env: { ...process.env, SHENLAN_CLIP: text },
+        })
+        child.on('error', () => resolve(false))
+        child.on('close', (code) => resolve(code === 0))
+        // stdin 也必须挂 error：命令不存在、被安全软件拦掉、或已经退出时，
+        // end() 是往一个关掉的管道里写（EPIPE）。未监听的 stream error 在 Node 里
+        // 等于 uncaughtException —— 一次「复制密码失败」能带走整个宿主。
+        child.stdin.on('error', () => {})
+        child.stdin.end(text, 'utf8')
+      } catch {
+        resolve(false)
+      }
+    })
+    return ok ? { ok: true } : { ok: false, error: '写不进剪贴板' }
+  }
+
+  /**
+   * 面板按钮：把某个后端拉起来，然后打开它的 WebUI。
+   *
+   * 为什么要有这个按钮：协议端的 WebUI（NapCat 6099 / SnowLuma 5099）是唯一能
+   * 「扫码」「接入 QQ 进程」「同意协议」的地方，而这些东西插件替不了。
+   * 开机脚本删掉之后，用户需要一个明确的入口 —— 不然只能自己去记端口、敲地址。
+   *
+   * 顺序固定「先确保进程在跑，再开页面」：进程没起来就开页面，浏览器只会显示
+   * 一句「无法访问」，用户会以为 WebUI 坏了。
+   */
+  async function openBackendWebui(which) {
+    const target = BACKEND_IDS.includes(which) ? which : backendOf(runtime.config)
+    let url = ''
+    let tip = ''
+    if (target === 'snowluma') {
+      const up = await snowluma.ensure({ reason: 'manual' })
+      url = 'http://127.0.0.1:' + snowluma.port
+      if (!up.ok) {
+        return failure('BUSINESS_FAILED', {
+          message: 'SnowLuma 没起来：' + String(up.error || '未知原因'),
+          hint: '到「设置 → SnowLuma」看安装目录填得对不对；目录填错时那里会列出试过哪些路径',
+        })
+      }
+      // 它一打开就是个「输入访问令牌」的框，而这份密码在设置里只显示成「已配置」，
+      // 用户没法照着打。顺手放进剪贴板：页面一出来直接 Ctrl+V + 回车就能进。
+      const copied = await clipboardWrite(snowluma.password)
+      tip = copied.ok
+        ? '；WebUI 密码已复制，粘贴进去就能进'
+        : (snowluma.password ? '；剪贴板没写进去，密码在 QQ 连接页的 SnowLuma 卡片里' : '；设置里没填 WebUI 密码，用的是它初始化时那一份')
+    } else {
+      const up = await napcat.ensure({ reason: 'manual' })
+      const webui = napcat.webui()
+      if (webui.ok) url = String(webui.origin || ('http://127.0.0.1:' + webui.port))
+      else url = 'http://127.0.0.1:6099'
+      if (up.ok === false && !up.skipped) {
+        return failure('BUSINESS_FAILED', {
+          message: 'NapCat 没起来：' + String(up.error || up.message || '未知原因'),
+          hint: '到「设置 → NapCat」确认启动脚本路径；也可以用 QQ 连接页的「启动协议端」再试',
+        })
+      }
+    }
+    const opened = openExternal(url)
+    if (!opened.ok) {
+      // 打不开浏览器不算失败：把地址告诉用户，让他自己点
+      return { ok: true, url, message: 'WebUI 在 ' + url + '，浏览器没自动打开，请手动访问' + tip }
+    }
+    return { ok: true, url, message: '已在浏览器打开 ' + url + '（' + (target === 'snowluma' ? 'SnowLuma' : 'NapCat') + '）' + tip }
+  }
+
+  /**
+   * 面板按钮：只把某个后端的进程拉起来，不切通道、不开浏览器。
+   *
+   * 为什么单独要有这个：关机重启之后两个协议端都不在，用户想在面板里先把某一套拉起来看一眼，
+   * 而不是去 E 盘双击 bat、或者点「启动并打开 WebUI」被一个浏览器标签打断。
+   */
+  async function startBackend(which) {
+    const target = BACKEND_IDS.includes(which) ? which : backendOf(runtime.config)
+    const inUse = backendOf(runtime.config) === target
+    if (target === 'snowluma') {
+      const up = await snowluma.ensure({ reason: 'manual' })
+      if (!up.ok) {
+        return failure('BUSINESS_FAILED', {
+          message: 'SnowLuma 没起来：' + String(up.error || '未知原因'),
+          hint: '到「设置 → SnowLuma」看安装目录填得对不对',
+        })
+      }
+      return {
+        ok: true,
+        backend: target,
+        message: inUse
+          ? 'SnowLuma 起来了；注入会自动挂到桌面 QQ 上，几秒后看「接入 QQ 进程」那一行'
+          : 'SnowLuma 起来了，但它不是当前协议端，通道还连在另一套上',
+      }
+    }
+    const up = await napcat.ensure({ reason: 'manual' })
+    if (up.ok === false || up.skipped) {
+      const why = up.skipped === 'channel-disabled' ? '通道开关关着' : String(up.error || up.message || '未知原因')
+      return failure('BUSINESS_FAILED', {
+        message: 'NapCat 没起来：' + why,
+        hint: '到「设置 → NapCat」确认启动脚本与安装目录；也可以点「启动并打开 WebUI」看它自己的报错',
+      })
+    }
+    return {
+      ok: true,
+      backend: target,
+      message: inUse
+        ? (up.online ? 'NapCat 已经在跑，而且已登录' : 'NapCat 起来了，正在登录（扫码或票据）')
+        : 'NapCat 起来了，但它不是当前协议端，通道还连在另一套上',
+    }
+  }
+
+  /**
+   * 面板按钮：把 SnowLuma 的注入挂到正在跑的那个 QQ 上。
+   *
+   * 这一步骤以前只能由用户进 WebUI 点「接入 QQ 进程」，可它偏偏是最容易丢的一步：
+   * QQ 重启一次、宿主重启一次，注入就没了 —— 而 SnowLuma 自己照旧活着、5099 照旧在听，
+   * 面板照旧说「在跑」，用户看到的却是「一条消息都不回」。所以给一个按钮，把话说清楚。
+   */
+  async function attachSnowluma() {
+    if (backendOf(runtime.config) !== 'snowluma') {
+      return failure('BUSINESS_FAILED', {
+        message: '当前不是 SnowLuma 模式，接入了也不会收发',
+        hint: '先在「当前连接」里切到 SnowLuma，再回来点接入',
+      })
+    }
+    const up = await snowluma.ensure({ reason: 'manual' })
+    if (!up.ok) {
+      return failure('BUSINESS_FAILED', {
+        message: 'SnowLuma 没起来：' + String(up.error || '未知原因'),
+        hint: '到「设置 → SnowLuma」看安装目录填得对不对',
+      })
+    }
+    const result = await snowluma.attach()
+    if (result.ok) return { ok: true, ...result }
+    return failure('BUSINESS_FAILED', {
+      message: String(result.error || '接入失败'),
+      hint: '桌面 QQ 要先打开并登录；接入后它会在几秒内连上，通道就通了',
+    })
+  }
+
+  /**
+   * 面板按钮：切到某个后端。
+   *
+   * 改配置 → 触发 onConfigChange → 那里统一做「停旧的、起新的、重连」。
+   * 已经就是这个模式时不会再触发变更，所以这里补一次「确保它在跑」，
+   * 免得用户点了一下以为没反应（其实什么事都没发生）。
+   */
+  async function switchBackend(to) {
+    if (!BACKEND_IDS.includes(to)) {
+      return failure('BUSINESS_FAILED', { message: '不认识的协议端：' + String(to || '(空)') })
+    }
+    const previous = backendOf(runtime.config)
+    if (previous !== to) {
+      const written = runtime.setConfig('channel.backend', to)
+      if (written && written.ok === false) return written
+      return { ok: true, backend: to, message: '已切到 ' + to + '，几秒内重连' }
+    }
+    const result = await applyBackend({ why: 'manual', backend: to })
+    return {
+      ok: result.ok !== false,
+      backend: to,
+      message: result.ok === false
+        ? String(result.error || '没起来')
+        : '模式已经是 ' + to + '，已确保它在跑',
+      error: result.ok === false ? String(result.error || '') : undefined,
+    }
+  }
+  // 先建通道再建工具表：发表情、@人、看头像这些工具需要通道。
   // 以前工具表先建、通道后建，只能靠运行时的全局变量补，结果是「工具在但发不出去」。
   //
   // mind / life 也是注入的（0.46.0）：能力层不再 import 心智层与生活层，
@@ -701,37 +980,44 @@ export function apply(ctx) {
   })
   runtime.registerTools(['proactive'])
 
-  function syncNapcatAutostart(config, login) {
-    try {
-      const startup = path.join(process.env.APPDATA || homedir(), 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup')
-      const file = path.join(startup, 'dsh-napcat-autostart.cmd')
-      const configured = String(config.channel?.napcatBat || '')
-      // 启动项优先调 NapCat 自己的 napcat.bat：用户脚本里写死的 `-q` 会无视登录方式。
-      const plan = (() => {
-        try {
-          return login?.plan?.() || { args: [], uin: '' }
-        } catch {
-          return { args: [], uin: '' }
+  /**
+   * 删掉历史遗留的「Windows 启动项」。
+   *
+   * 以前的实现是往 Startup 目录写一个 `dsh-napcat-autostart.cmd`，登录 Windows 就拉起 NapCat。
+   * 它有三个治不好的问题，所以整条路已经撤掉：
+   *   1. 宿主没开、协议端却在跑 —— 3001 被占着，用户不知道为什么连不上；
+   *   2. 那个 .cmd 里写死了 `-q` 与账号，改了登录方式它不跟着变；
+   *   3. 切到 SnowLuma 模式后它照样启动，把正在用的注入端顶掉。
+   *
+   * 现在由插件在启动时自己调（`applyBackend({ reason:'boot' })`）：开宿主 = 拉起当前后端，
+   * 关宿主 = 什么都不该留着。这里只负责把旧机器上那份残留清掉，清一次就够了。
+   */
+  function cleanupNapcatAutostart() {
+    const startup = path.join(process.env.APPDATA || homedir(), 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup')
+    // `.disabled` 是上一版「先改名停用」留下的：它还在启动目录里躺着，是个死文件，
+    // 该一起清掉 —— 以后有人手动把后缀改回来，就又是一份会抢端口的启动项。
+    const legacy = [
+      path.join(startup, 'dsh-napcat-autostart.cmd'),
+      path.join(startup, 'dsh-napcat-autostart.cmd.disabled'),
+    ]
+    const marker = path.join(path.dirname(String(runtime.config.channel?.napcatBat || '')), '.napcat-autostart-enabled')
+    const removed = []
+    for (const file of [...legacy, marker]) {
+      try {
+        if (existsSync(file)) {
+          unlinkSync(file)
+          removed.push(file)
         }
-      })()
-      const target = plan.launchTarget || configured
-      if (!target) return { ok: false, error: '没有配置 NapCat 启动脚本路径，也找不到安装目录' }
-      const marker = path.join(path.dirname(configured || target), '.napcat-autostart-enabled')
-      mkdirSync(startup, { recursive: true })
-      // 启动项常驻；开关键只控制标记文件：关=保留启动项但跳过启动，用户自己双击。
-      // 登录参数跟着配置走：扫码方式不再带 `-q`，票据/密码方式才带。
-      // 密码只进进程环境，绝不写进这个 .cmd。
-      const args = Array.isArray(plan.args) && plan.args.length ? ' ' + plan.args.map((one) => '"' + one + '"').join(' ') : ''
-      const lines = ['@echo off', 'if not exist "' + marker + '" exit /b 0']
-      if (plan.uin && plan.mode !== 'qr') lines.push('set "NAPCAT_QUICK_ACCOUNT=' + plan.uin + '"')
-      lines.push('call "' + target + '"' + args)
-      writeFileSync(file, lines.join('\r\n') + '\r\n', 'utf8')
-      if (config.channel?.autoStartNapcat === true) writeFileSync(marker, '1', 'utf8')
-      else if (existsSync(marker)) unlinkSync(marker)
-      return { ok: true, enabled: config.channel?.autoStartNapcat === true }
-    } catch (error) {
-      return { ok: false, error: String(error?.message || error) }
+      } catch (error) {
+        // 删不掉不算失败：下次启动还会再试，这里只留痕
+        log('[whale] 清理旧启动项失败：' + file + ' · ' + String(error?.message || error))
+      }
     }
+    if (removed.length) {
+      runtime.log('autostart_cleanup', { removed, note: '开机拉起已改由插件负责' })
+      log('[whale] 已删掉旧的 Windows 启动项，以后由插件在启动时拉起协议端')
+    }
+    return { removed }
   }
 
   async function describeImageFile(file, question) {
@@ -1037,6 +1323,12 @@ export function apply(ctx) {
   let offlineSince = 0
   let lastWatchdogAt = 0
   let watchdogRecovering = false
+  // 这次宿主生命周期里，通道到底连上过没有。手动模式靠它划界：
+  // 没连上过 = 用户还没点启动（不许动）；连上过再掉线 = 出事了（必须救）。
+  let everOnline = false
+  // SnowLuma 被看门狗拉起的时刻（最近一小时）：一小时内两次还救不回来，说明不是「偶发掉线」，
+  // 再拉就是往死循环里添柴 —— 宁可停在面板上让你看见，也不要把进程每分钟重启一遍。
+  let snowRescueAt = []
   // 跳过原因的留痕节流：同一原因/阶段只记一次，之后每 10 分钟补一条心跳。
   // 不做节流的话，账号一直等扫码时这条每分钟写一次（实测一天 657 条、占审计 45%），
   // 真正的异常会被它淹掉。
@@ -1045,9 +1337,23 @@ export function apply(ctx) {
   const watchdogTimer = ticker.every(60_000, 'watchdog', async () => {
     try {
       // 群名缓存顺手续一下（30 分钟节流，不额外发请求）。
-      if (channel.state() === 'online') channel.refreshGroups().catch(() => {})
+      if (channel.state() === 'online') {
+        // 见过在线就记一辈子（本次宿主生命周期内）：手动模式下这是「该不该救」的分界线
+        everOnline = true
+        channel.refreshGroups().catch(() => {})
+      }
       const cfg = runtime.config.channel || {}
       if (cfg.watchdogEnabled !== true || cfg.enabled !== true) { offlineSince = 0; return }
+      // 手动模式下只救「连上过又掉」的那一次；从没连上过就是「用户还没点启动」，
+      // 手指都不许动 —— 否则开机就成了每分钟拉起一次进程、反复往 QQ 里注入
+      // （窗口狂弹、风扇狂转）。分界线是「有没有真的连上过」，不是「开没开自动」。
+      if (watchdogPolicy(runtime.config, everOnline) === 'idle') {
+        // everOnline 只活在内存里：关机重启、DSH 自己崩一次，它都会归零。
+        // 所以再看一眼进程 —— 协议端还在跑就说明当初是你点起来的，那掉线照样要救。
+        const aliveBackend = backendOf(runtime.config)
+        const alive = aliveBackend === 'snowluma' ? await snowluma.running() : await napcat.napcatRunning()
+        if (!alive) { offlineSince = 0; return }
+      }
       const now = Date.now()
       // 电脑睡眠 / 进程被挂起时，定时器不会跑。醒来后第一次 tick 如果看到
       // 已经离线，不能从「现在」重新等 2 分钟 —— 那等于把睡眠前那一段丢了。
@@ -1076,9 +1382,21 @@ export function apply(ctx) {
       if (watchdogRecovering) return
       watchdogRecovering = true
       let result
+      const watchdogBackend = backendOf(runtime.config)
+      // 先按「最近一小时」过滤再判，否则昨天那两条会永远把今天的救援挡在门外
+      snowRescueAt = snowRescueAt.filter((t) => now - t < 60 * 60_000)
+      const snowLimited = snowRescueAt.length >= 2
       try {
         result = await Promise.race([
-          napcat.recover({ downMs, reason: 'watchdog' }),
+          // 两种模式的自愈不是一回事：
+          //   NapCat 要看登录阶段（可能在等扫码，那就别重启），走 recover()；
+          //   SnowLuma 压根不登录，它只可能「进程没在跑」，拉起来就够了 ——
+          //   在这里调 recover() 会把「注入端在跑、但桌面 QQ 被关掉」误判成协议端故障。
+          watchdogBackend === 'snowluma'
+            ? (snowLimited
+                ? Promise.resolve({ ok: false, skipped: 'rate-limit', phase: 'snowluma' })
+                : snowluma.ensure({ reason: 'watchdog' }))
+            : napcat.recover({ downMs, reason: 'watchdog' }),
           new Promise((resolve) => setTimeout(() => resolve({
             ok: false,
             restarted: false,
@@ -1088,7 +1406,21 @@ export function apply(ctx) {
       } finally {
         watchdogRecovering = false
       }
-      if (result?.restarted) {
+      if (watchdogBackend === 'snowluma') {
+        // 只在「这次真的做了什么」时留痕：每分钟一条「它已经在跑」会把审计刷满。
+        if (result?.started) {
+          snowRescueAt = snowRescueAt.filter((t) => now - t < 60 * 60_000)
+          snowRescueAt.push(now)
+          runtime.log('snowluma_recover', {
+            downMs,
+            ok: result.ok,
+            webuiUp: result.webuiUp === true,
+            message: result.message || '',
+            error: result.error || '',
+          })
+          log('[whale] 看门狗：' + (result.ok ? '已重新拉起 SnowLuma' : (result.error || 'SnowLuma 没起来')))
+        }
+      } else if (result?.restarted) {
         runtime.log('napcat_recover', {
           downMs,
           attempt: result.attempt,
@@ -1231,7 +1563,9 @@ export function apply(ctx) {
   }
   runtime.transcribeFile = transcribeFile
 
-  syncNapcatAutostart(runtime.config, napcat)
+  // 开机拉起协议端已改由插件负责（见 ctx.effect 里的 applyBackend），
+  // 这里只把旧机器上那份 Windows 启动项清掉 —— 留着它会跟插件抢 3001。
+  cleanupNapcatAutostart()
   // 联网闸的策略由配置驱动：启动时先装一次，之后每次改白名单/次数由订阅者重装。
   // 不装的话 web.mjs 会按「白名单空＝全不许」的默认值拦下所有联网请求。
   const netAtStart = configureNet(runtime.config)
@@ -1258,23 +1592,22 @@ export function apply(ctx) {
     usage.configure(runtime.config)
     channel.config = runtime.config
     napcat.relink(runtime.config)
+    snowluma.relink(runtime.config)
     // 界面上「联网白名单 / 每小时联网次数」拨完立刻生效，不用重启、不用去 QQ 试
     configureNet(runtime.config)
 
     const loginChanged = keys.some((k) => k.startsWith('channel.login.'))
-    const autostartChanged = hit('channel.autoStartNapcat') || hit('channel.napcatBat') || hit('channel.selfId') || loginChanged
-    const reconnectChanged = ['channel.enabled', 'channel.wsUrl', 'channel.token', 'channel.selfId'].some(hit)
+    const backendChanged = hit('channel.backend')
+    // 两个后端各存一份地址/令牌，所以这四个键也要触发重连 —— 改的是「当前那份」时
+    // 不重连，用户会看到「保存了但没生效」，然后去怀疑是不是要重启 DSH。
+    const reconnectChanged = [
+      'channel.enabled', 'channel.wsUrl', 'channel.token', 'channel.selfId',
+      'channel.backend',
+      'channel.backends.napcat.wsUrl', 'channel.backends.napcat.token',
+      'channel.backends.snowluma.wsUrl', 'channel.backends.snowluma.token',
+    ].some(hit)
 
     // 启动项里的参数跟着登录方式走：扫码不带 -q，票据/密码带 -q。
-    if (autostartChanged) {
-      try {
-        const synced = syncNapcatAutostart(runtime.config, napcat)
-        if (!synced.ok) log('[whale] 开机自启设置失败：' + synced.error)
-      } catch (error) {
-        log('[whale] 开机自启同步失败：' + String(error?.message || error))
-      }
-    }
-
     // 登录方式 / 密码改完立即试一次：这才是「改完就生效」，不用等重启 DSH。
     let note = ''
     if (hit('channel.login.mode') || hit('channel.login.password')) {
@@ -1288,6 +1621,27 @@ export function apply(ctx) {
 
     // 通道地址/令牌/QQ 号/开关变了才重连；只改登录相关的不该把在线连接踢掉
     if (reconnectChanged) {
+      // 切模式要先动进程，再做重连：进程还没起来就去连，只会连到没人听的端口，
+      // 然后在退避里等十几秒，用户看到的是「切了半天没反应」。
+      if (backendChanged) {
+        try {
+          const switched = await applyBackend({ why: 'switch' })
+          runtime.log('backend_switch', {
+            backend: switched.backend,
+            stopped: switched.stopped,
+            started: switched.started,
+            ok: switched.ok,
+            message: switched.message || '',
+            error: switched.error || '',
+          })
+          if (switched.warning) {
+            runtime.log('backend_switch_warning', { backend: switched.backend, text: switched.warning })
+            log('[whale] ' + switched.warning)
+          }
+        } catch (error) {
+          log('[whale] 切换协议端失败：' + String(error?.message || error))
+        }
+      }
       try {
         channel.stop()
         if (runtime.config.channel?.enabled !== false) channel.start()
@@ -1297,8 +1651,16 @@ export function apply(ctx) {
       // 换号 / 改地址 / 换令牌：NapCat 那边是按号存的配置，也得跟着改，
       // 否则新号的 onebot11_<QQ>.json 里没有服务端，3001 没人听，
       // 面板就一直停在「登录成功，等通道连上」。ensure() 里会先补配置再按需重启。
+      //
+      // 但这条也必须受两件事约束：
+      //   1) 「自动启动协议端」关着时不动进程（接了外部后端就靠这个不抢端口）；
+      //   2) 当前模式不是 NapCat 时更不能动 —— 那会把正在用的注入端顶掉。
       const napcatTouched = ['channel.enabled', 'channel.selfId', 'channel.wsUrl', 'channel.token'].some(hit)
-      if (napcatTouched && runtime.config.channel?.enabled === true) {
+      // 不再有「开机自启」这个开关（启动项已删）：改地址/换号时该起就起，
+      // 但只在当前模式是 NapCat 时 —— 否则会起一个 NapCat 去抢注入端的 3001。
+      if (napcatTouched
+        && runtime.config.channel?.enabled === true
+        && backendOf(runtime.config) === 'napcat') {
         napcat.ensure({ reason: 'manual' }).catch((error) => log('[whale] 启动协议端失败：' + String(error?.message || error)))
       }
     }
@@ -1311,7 +1673,7 @@ export function apply(ctx) {
   // 面板不再靠 5 秒一次的整包轮询判断「有没有变」：这里每秒算一次低成本摘要，
   // 变了才给连着的窗口推一句 invalidate。没有窗口连着时定时器根本不跑。
   const panelEvents = createEventHub({
-    keyOf: () => eventKeyOf({ runtime, sandbox, channel, napcat }),
+    keyOf: () => eventKeyOf({ runtime, sandbox, channel, napcat, snowluma }),
     interval: 1000,
   })
 
@@ -1844,9 +2206,35 @@ export function apply(ctx) {
         ready
           .then(() => {
             channel.start()
-            // 给 Windows 启动项里的 NapCat 一点时间，避免两边同时拉起两份。
+            // 开机由插件自己拉起当前后端（不再依赖 Windows 启动项）。
+            // 旧的启动项在装配阶段已经清掉了（cleanupNapcatAutostart）。
             bootTimer = setTimeout(() => {
-              napcat.ensure({ reason: 'boot' }).catch((error) => log('[whale] 开机登录失败：' + String(error?.message || error)))
+              // 「打开宿主就自动拉起协议端」被明确关掉时，只连通道、不碰进程：
+              // 有人不想一开 DSH 就让 QQ、注入端、协议端一起挤着启动 —— 那一下风扇是真的会转起来。
+              // 通道该连还是照连，进程由用户在面板里点「启动 SnowLuma / 启动 NapCat」。
+              if (runtime.config.channel?.autoStartBackend === false) {
+                log('[whale] 已按设置跳过自动拉起协议端；面板里点「启动 SnowLuma / 启动 NapCat」即可')
+                return
+              }
+              // 两种模式走同一条路：停掉另一个 → 起当前这个 → 重连由 channel 的退避负责。
+              // 以前 NapCat 这条依赖「开机自启」开关在启动项里拉起，宿主没开它却在跑；
+              // 现在只有这一处，开宿主就等于拉起协议端。
+              applyBackend({ why: 'boot' })
+                .then((result) => {
+                  // 开机这一条必须留痕：用户问「我现在到底连的是哪个」时，
+                  // 配置里写的是选择，这条写的是**实际做了什么**（停掉谁、起了谁）。
+                  runtime.log('backend_boot', {
+                    backend: result.backend,
+                    stopped: result.stopped,
+                    started: result.started,
+                    ok: result.ok,
+                    message: result.message || '',
+                    error: result.error || '',
+                  })
+                  if (!result.ok) log('[whale] 开机拉起协议端失败：' + (result.error || '未知原因'))
+                  else if (result.warning) log('[whale] ' + result.warning)
+                })
+                .catch((error) => log('[whale] 开机拉起协议端失败：' + String(error?.message || error)))
             }, 6000)
             bootTimer.unref?.()
           })
@@ -1946,6 +2334,9 @@ export function apply(ctx) {
               const args = body.args && typeof body.args === 'object' && !Array.isArray(body.args) ? body.args : {}
               const result = await runAction(op, args, {
                 runtime, sandbox, chat, channel, guard, card, peerOf, at: () => Date.now(),
+                // 面板上的「切协议端 / 打开它的 WebUI」要走装配层这两个函数：
+                // 它们知道当前进程状态，也持有 applyBackend 那一份唯一的切换实现。
+                backend: { switchTo: switchBackend, openWebui: openBackendWebui, attach: attachSnowluma, start: startBackend },
               })
               if (!result) { sendJson(res, 404, failure('UNKNOWN_OP', { detail: op })); return }
               sendJson(res, 200, result)
@@ -1988,6 +2379,16 @@ export function apply(ctx) {
               if (action === 'status') {
                 await napcat.poll()
                 sendJson(res, 200, { ok: true, login: napcat.snapshot() })
+                return
+              }
+              // 当前模式是 SnowLuma 时，下面这些按钮都属于 NapCat：点下去会起一个 NapCat
+              // 去抢 3001，把正在用的注入端顶掉，表现是「点了一下，两个都不通了」。
+              // 与其让它装作在转圈，不如直接说清楚该先干什么。
+              if (backendOf(runtime.config) === 'snowluma') {
+                sendJson(res, 200, failure('WRONG_BACKEND', {
+                  login: napcat.snapshot(),
+                  snowluma: snowluma.snapshot(),
+                }))
                 return
               }
               if (action === 'ticket' || action === 'password' || action === 'qr') {

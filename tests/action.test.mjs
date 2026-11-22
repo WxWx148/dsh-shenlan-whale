@@ -50,6 +50,9 @@ const ctx = {
   guard: { note: rec('guard.note') },
   card: (row) => ({ kind: 'card', row }),
   peerOf: () => ({ scope: 'private', id: '1001' }),
+  // 双后端：这三个按钮的实现在 index.js（那里持有唯一的切换顺序与注入入口），
+  // 这里只验「op 有没有正确落到装配层注入的那几个函数上」。
+  backend: { switchTo: rec('backend.switchTo'), openWebui: rec('backend.openWebui'), attach: rec('backend.attach'), start: rec('backend.start') },
   at: () => 1234,
 }
 
@@ -74,11 +77,15 @@ const cases = [
   { op: 'skill.amend', args: { id: 's1', name: '新名' }, name: 'runtime.amendSkill', with: ['s1', { name: '新名', what: undefined, group: undefined }, { actor: 'panel' }] },
   { op: 'skill.teach', args: { name: '技能', what: '做件事' }, name: 'runtime.teachSkill', with: [{ name: '技能', what: '做件事', group: 'do', risk: 'low' }] },
   { op: 'skill.set', args: { id: 's1', on: true, confirm: false }, name: 'runtime.setSkill', with: ['s1', 'on', { confirm: false, actor: 'panel' }] },
+  { op: 'connection.switch', args: { backend: 'snowluma' }, name: 'backend.switchTo', with: ['snowluma'] },
+  { op: 'connection.webui', args: { backend: 'napcat' }, name: 'backend.openWebui', with: ['napcat'] },
+  { op: 'connection.start', args: { backend: 'snowluma' }, name: 'backend.start', with: ['snowluma'] },
+  { op: 'connection.attach', args: {}, name: 'backend.attach', with: [] },
 ]
 
 await check('动作清单就是全部实现，一个不多一个不少', () => {
-  assert.equal(ACTION_OPS.length, 22)
-  assert.equal(new Set(ACTION_OPS).size, 22, 'op 不能重名')
+  assert.equal(ACTION_OPS.length, 26)
+  assert.equal(new Set(ACTION_OPS).size, 26, 'op 不能重名')
   const covered = new Set([...cases.map((one) => one.op), 'qq.send', 'qzone.post', 'config.reload'])
   assert.deepEqual([...ACTION_OPS].sort(), [...covered].sort())
 })

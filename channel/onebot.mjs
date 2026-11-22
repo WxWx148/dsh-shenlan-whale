@@ -18,6 +18,7 @@ import path from 'node:path'
 import { KIND, SCOPE, SOURCE } from '../facts/index.mjs'
 import { writeJson } from '../base/core.mjs'
 import { Dedupe } from '../decide/index.mjs'
+import { activeEndpoint } from './backends.mjs'
 
 /** 90 秒一个帧都没有，就当这条连接死了（NapCat 心跳 30 秒一次，留三倍余量） */
 const STALE_MS = 90_000
@@ -444,11 +445,14 @@ export class OneBotChannel {
   }
 
   #url() {
-    const raw = String(this.config.channel?.wsUrl || '')
+    // 地址与令牌由 backends 层按「当前选了哪个后端」给出：
+    // NapCat 与 SnowLuma 各存一份令牌，换模式时只需改选择器，不用去复制令牌。
+    // 某个后端没填时会回落到 channel.wsUrl / channel.token（老配置照常能用）。
+    const { wsUrl, token } = activeEndpoint(this.config)
+    const raw = String(wsUrl || '')
     if (!raw) return null
     try {
       const url = new URL(raw)
-      const token = String(this.config.channel?.token || '')
       if (token) url.searchParams.set('access_token', token)
       return url
     } catch {
@@ -632,7 +636,9 @@ export class OneBotChannel {
       this.lastFrameAt = this.openedAt
       this.closedCode = 0
       this.#mark('online')
-      this.log('[channel] 已连上 ' + String(this.config.channel?.wsUrl || ''))
+      // 日志里报的是**实际连的地址**，不是配置里那份：换后端之后两者会不一样，
+      // 报错了却写着旧地址，排查时会一直往错的方向找。
+      this.log('[channel] 已连上 ' + activeEndpoint(this.config).wsUrl)
       // 先补发掉线期间排队的消息，再补历史：顺序反了的话，用户会先看到
       // 补回来的旧上下文，再看到迟到的那句回复。
       void this.flushOutbox()

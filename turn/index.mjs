@@ -1140,7 +1140,10 @@ export class Turn {
     // 同一条 QQ 消息重复投递（重连补回、多连接、协议端重放）：只处理一次。
     // 放在落盘之前：否则日志里会先多出一行，再谈去重就晚了。
     const messageId = String(event.payload?.messageId || '')
-    if (messageId && typeof this.runtime.claimMessage === 'function' && !this.runtime.claimMessage(messageId)) {
+    // 补回的事件在 backfill 里已经认领过（claim 必须先占坑，否则会漏一个竞态窗口），
+    // 这里再 claim 一次就是自己把自己当重复丢掉 —— 表现是「主人私聊补回来了却不回」。
+    const claimedByBackfill = event.payload?.backfilled === true
+    if (!claimedByBackfill && messageId && typeof this.runtime.claimMessage === 'function' && !this.runtime.claimMessage(messageId)) {
       return { ok: true, skipped: true, reason: '重复投递', event }
     }
     // 先落事件再判断：回不回是行为，收没收到是事实，事实不能因为「不回」就丢掉

@@ -11,7 +11,7 @@ rem
 rem 已经有 NapCat 在跑（WebUI 端口 6099 被占用）就直接退出。
 rem 两份 NapCat 会抢 6099 和 3001，谁都给不了服务，还会让看门狗以为没在跑。
 netstat -ano | findstr /c:"LISTENING" | findstr /c:":6099" >nul && exit /b 0
-cd /d "%USERPROFILE%\.dsh\qq-fish\napcat\4.18.41"
+cd /d "E:\深蓝QQ桥\vendor\napcat\4.18.41"
 if "%~1"=="" (
   call napcat.bat -q 1000000001
 ) else (

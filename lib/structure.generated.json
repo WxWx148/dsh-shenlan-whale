@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-11-21T08:09:02.260Z",
+  "generatedAt": "2026-11-22T14:13:57.660Z",
   "schema": 1,
   "api": {
     "base": "/api/shenlan",
@@ -251,10 +251,27 @@
       "desc": "OneBot 协议、NapCat 登录、掉线补回",
       "files": [
         {
+          "file": "backends.mjs",
+          "path": "channel/backends.mjs",
+          "dir": ".",
+          "lines": 124,
+          "exports": [
+            "BACKEND",
+            "BACKEND_IDS",
+            "BACKEND_LABELS",
+            "activeEndpoint",
+            "backendOf",
+            "otherBackend",
+            "switchPlan",
+            "watchdogPolicy"
+          ],
+          "via": "import"
+        },
+        {
           "file": "backfill.mjs",
           "path": "channel/backfill.mjs",
           "dir": ".",
-          "lines": 182,
+          "lines": 190,
           "exports": [
             "backfillMissed"
           ],
@@ -264,28 +281,47 @@
           "file": "index.mjs",
           "path": "channel/index.mjs",
           "dir": ".",
-          "lines": 17,
+          "lines": 25,
           "exports": [
+            "BACKEND",
+            "BACKEND_IDS",
+            "BACKEND_LABELS",
+            "DEFAULT_WEBUI_PORT",
             "MODE_LABELS",
             "NapCatLogin",
             "OneBotChannel",
+            "SnowLumaRunner",
+            "activeEndpoint",
             "ageText",
+            "backendOf",
             "backfillMissed",
+            "candidateDirs",
+            "candidateRoots",
             "describeLogin",
             "endpointOf",
             "ensureOneBotServer",
             "friendlySendError",
+            "inspectDir",
             "installFromLauncher",
             "napcatHash",
             "onebotConfigPath",
+            "otherBackend",
             "passwordDigest",
             "planLogin",
+            "probePort",
             "probeTcp",
+            "processQuery",
             "qrPathOf",
             "requestKind",
+            "resolveDir",
             "resolveInstall",
+            "start",
+            "stop",
+            "switchPlan",
             "toRaw",
-            "uinFromLauncher"
+            "uinFromLauncher",
+            "watchdogPolicy",
+            "webuiLoginState"
           ],
           "via": "import"
         },
@@ -293,11 +329,12 @@
           "file": "napcat.mjs",
           "path": "channel/napcat.mjs",
           "dir": ".",
-          "lines": 1371,
+          "lines": 1453,
           "exports": [
             "MODE_LABELS",
             "NapCatLogin",
             "ageText",
+            "candidateRoots",
             "describeLogin",
             "endpointOf",
             "ensureOneBotServer",
@@ -307,6 +344,7 @@
             "passwordDigest",
             "planLogin",
             "probeTcp",
+            "processQuery",
             "qrPathOf",
             "resolveInstall",
             "uinFromLauncher"
@@ -317,7 +355,7 @@
           "file": "onebot.mjs",
           "path": "channel/onebot.mjs",
           "dir": ".",
-          "lines": 1457,
+          "lines": 1463,
           "exports": [
             "OneBotChannel",
             "friendlySendError",
@@ -325,29 +363,66 @@
             "toRaw"
           ],
           "via": "import"
+        },
+        {
+          "file": "snowluma.mjs",
+          "path": "channel/snowluma.mjs",
+          "dir": ".",
+          "lines": 737,
+          "exports": [
+            "DEFAULT_WEBUI_PORT",
+            "SnowLumaRunner",
+            "candidateDirs",
+            "inspectDir",
+            "probePort",
+            "resolveDir",
+            "start",
+            "stop",
+            "webuiLoginState"
+          ],
+          "via": "import"
         }
       ],
       "exports": [
+        "BACKEND",
+        "BACKEND_IDS",
+        "BACKEND_LABELS",
+        "DEFAULT_WEBUI_PORT",
         "MODE_LABELS",
         "NapCatLogin",
         "OneBotChannel",
+        "SnowLumaRunner",
+        "activeEndpoint",
         "ageText",
+        "backendOf",
         "backfillMissed",
+        "candidateDirs",
+        "candidateRoots",
         "describeLogin",
         "endpointOf",
         "ensureOneBotServer",
         "friendlySendError",
+        "inspectDir",
         "installFromLauncher",
         "napcatHash",
         "onebotConfigPath",
+        "otherBackend",
         "passwordDigest",
         "planLogin",
+        "probePort",
         "probeTcp",
+        "processQuery",
         "qrPathOf",
         "requestKind",
+        "resolveDir",
         "resolveInstall",
+        "start",
+        "stop",
+        "switchPlan",
         "toRaw",
-        "uinFromLauncher"
+        "uinFromLauncher",
+        "watchdogPolicy",
+        "webuiLoginState"
       ]
     },
     {
@@ -778,7 +853,7 @@
           "file": "index.mjs",
           "path": "turn/index.mjs",
           "dir": ".",
-          "lines": 3062,
+          "lines": 3065,
           "exports": [
             "Turn",
             "buildPrompt",
@@ -1526,7 +1601,7 @@
           "file": "panel-view.mjs",
           "path": "view/panel-view.mjs",
           "dir": ".",
-          "lines": 2402,
+          "lines": 2685,
           "exports": [
             "CARD_PARTS",
             "PAGE_CARDS",
@@ -1624,7 +1699,7 @@
           "file": "config.mjs",
           "path": "truth/config.mjs",
           "dir": ".",
-          "lines": 435,
+          "lines": 462,
           "exports": [
             "DEFAULTS",
             "applyInto",
@@ -1718,7 +1793,7 @@
           "file": "panel.mjs",
           "path": "truth/panel.mjs",
           "dir": ".",
-          "lines": 671,
+          "lines": 700,
           "exports": [
             "LEVEL",
             "PANEL_GROUPS",
@@ -1825,7 +1900,7 @@
           "file": "action.mjs",
           "path": "app/action.mjs",
           "dir": ".",
-          "lines": 189,
+          "lines": 220,
           "exports": [
             "ACTION_OPS",
             "runAction"
@@ -1871,7 +1946,7 @@
           "file": "events.mjs",
           "path": "app/events.mjs",
           "dir": ".",
-          "lines": 101,
+          "lines": 108,
           "exports": [
             "createEventHub",
             "eventKeyOf"
@@ -1882,7 +1957,7 @@
           "file": "failure.mjs",
           "path": "app/failure.mjs",
           "dir": ".",
-          "lines": 192,
+          "lines": 201,
           "exports": [
             "FAILURES",
             "FAILURE_CODES",
@@ -1985,7 +2060,7 @@
         "file": "client.panel.js",
         "path": "lib/client.panel.js",
         "dir": ".",
-        "lines": 3601,
+        "lines": 3659,
         "exports": [],
         "via": "regex"
       },
@@ -2008,12 +2083,12 @@
   "stats": {
     "parentsLanded": 12,
     "parentsPlanned": 0,
-    "files": 77,
-    "lines": 35273,
+    "files": 79,
+    "lines": 37086,
     "pages": 7,
     "routes": 14,
     "flatModules": 2,
-    "exports": 355
+    "exports": 374
   },
   "problems": []
 }
