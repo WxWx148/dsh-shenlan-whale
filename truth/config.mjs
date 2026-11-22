@@ -41,6 +41,9 @@ export const DEFAULTS = Object.freeze({
   modelFollowDefault: true,
   modelProvider: '',
   model: '',
+  // 思考档位：'default' = 不传，跟随模型自己的默认；off/low/high/max 才显式传给宿主。
+  // 不能传空串给宿主 —— 它会按「非法值」直接报错，所以非档位值一律整项省略。
+  modelReasoningEffort: 'default',
 
   // QQ 通道
   channel: Object.freeze({
@@ -201,6 +204,10 @@ export const DEFAULTS = Object.freeze({
     auditKinds: Object.freeze([]),
     auditNoise: true,
     redact: true,
+    // 历史记录留几天：审计/事件/行为/思维链四份同构日志按这个天数清。
+    // 定 7 天不是为了省盘 —— 单文件超过 25000 行就不进解析缓存，面板每开一次
+    // 都要整份重解析；7 天约 2 万行，正好落在缓存线内。
+    keepDays: 7,
   }),
 
   // 进化

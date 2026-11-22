@@ -197,13 +197,12 @@ await check('解析与还原来回一遍，内容不丢', async () => {
   assert.match(back, /忠诚，认实力不认嘴皮子。/)
 })
 
-await check('核心节清单里的三节都真的在默认人设里', async () => {
-  const { dir, book } = newBook()
-  const titles = book.sections().map((section) => section.title)
+await check('核心节清单里的每一节都真的在默认人设里', async () => {
+  const file = path.join(HERE, '..', 'lib', 'persona.default.md')
+  const titles = parseSections(readFileSync(file, 'utf8')).sections.map((section) => section.title)
   for (const title of CORE_SECTIONS) {
     assert.ok(titles.includes(title), `默认人设里必须有「${title}」`)
   }
-  rmSync(dir, { recursive: true, force: true })
 })
 
 await check('沉淀手感：记进「学来的手感」那一节', async () => {
@@ -212,7 +211,7 @@ await check('沉淀手感：记进「学来的手感」那一节', async () => {
   assert.equal(result.ok, true)
   assert.equal(result.changed, true)
   const text = book.read()
-  assert.match(text, /七、学来的手感/, '要有那一节')
+  assert.match(text, /九、学来的手感/, '要有那一节')
   assert.match(text, /听不懂就扣一个问号/)
   rmSync(dir, { recursive: true, force: true })
 })
@@ -263,7 +262,7 @@ await check('出厂人设不和表达规则打架：逗号该写就写，不许�
   for (const stale of ['逗号也少用', '靠换行断气', '断句靠换行', '分两三条发', '一条一个念头']) {
     assert.ok(!raw.includes(stale), `出厂人设里还有「${stale}」`)
   }
-  for (const want of ['句内停顿写逗号', '别拿空格代替逗号', '换行只在真换话题时用', '不列清单', '不编号']) {
+  for (const want of ['句内停顿写逗号', '别拿空格代替', '换行只在真换话题时用', '不列清单', '不编号']) {
     assert.ok(raw.includes(want), `出厂人设里少了「${want}」`)
   }
 })
@@ -271,9 +270,9 @@ await check('出厂人设不和表达规则打架：逗号该写就写，不许�
 await check('出厂人设：主人指令最高优先级，且写在自动进化改不动的核心节', async () => {
   const file = path.join(HERE, '..', 'lib', 'persona.default.md')
   const parsed = parseSections(readFileSync(file, 'utf8'))
-  const base = parsed.sections.find((section) => section.title === '一、底色')
-  assert.ok(base && base.core, '「一、底色」必须是核心节')
-  assert.match(base.body, /【最高优先级】主人的明确指令/, '主人优先级要写进灵魂，不能只靠提示词')
+  const base = parsed.sections.find((section) => section.title === '一、最高优先级')
+  assert.ok(base && base.core, '「一、最高优先级」必须是核心节')
+  assert.match(base.body, /主人的明确指令/, '主人优先级要写进灵魂，不能只靠提示词')
   assert.match(base.body, /只对主人有效，别人不适用/, '不能把主人权限泛化到群里其他人')
 })
 

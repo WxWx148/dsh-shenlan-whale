@@ -30,7 +30,10 @@ export function eventKeyOf({ runtime, sandbox, channel, napcat } = {}) {
   })
   const login = part(() => {
     const state = napcat?.snapshot?.() || {}
-    return [state.status, state.state].filter((v) => v !== undefined).join(':')
+    // snapshot 展开的是 describeLogin()，阶段字段叫 phase（waiting_qr/scanned/…）。
+    // 以前读 status/state 两个不存在的字段，摘要恒为空串 —— 等扫码→已扫码等
+    // 通道状态不变的阶段推进不会 invalidate，面板只能等兜底轮询才刷新。
+    return String(state.phase || '')
   })
   return [
     part(() => Number(runtime?.configRevision) || 0),

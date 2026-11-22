@@ -176,6 +176,12 @@ const RAW_ITEMS = [
     placeholder: '留空 = 跟随当前对话；没有对话模型时用 deepseek-flash',
     hint: '写模型自己的名字（例如 deepseek-chat）。默认档：deepseek-account / deepseek-flash；填错不会崩，但每次生成都会失败并说明原因',
   }),
+  // 档位不是模型，是「想多久」：同一个 flash 也能从 off 调到 max。
+  // 之前这一项根本没接上——插件从来没给宿主传过 reasoningEffort，所以一直在跑模型默认档。
+  oneOf('modelReasoningEffort', '思考档位', 'model', ['default', 'off', 'low', 'high', 'max'], {
+    optionLabels: { default: '跟随模型默认（一般就是 high）', off: '关（最快最省）', low: '低', high: '高', max: '最大（最贵，也最会琢磨）' },
+    hint: '调高更会推理、也更贵；调低更快更省但容易犯迷糊。改完下一条消息就生效，不用重启',
+  }),
 
   // ── QQ 连接 ───────────────────────────────────────────────────
   bool('channel.enabled', '启用 QQ 通道', 'channel'),
@@ -364,6 +370,13 @@ num('channel.turnTimeoutMs', '等模型多久', 'channel', { min: 10_000, max: 1
     hint: '通道状态、心跳这类一天两万行的记录默认不显示；关掉就一条不落地全列出来。原始记录一直都在',
   }),
   bool('log.redact', '日志脱敏', 'ops', { risk: RISK.HIGH, hint: '关掉会把密钥写进日志，只在排障时临时关' }),
+  num('log.keepDays', '历史记录留几天', 'ops', {
+    min: 1,
+    max: 90,
+    step: 1,
+    unit: '天',
+    hint: '审计、事件、行为、思维链四份记录每天清一次，超过这个天数的删掉。改小会立刻变快：单份超过 2.5 万行时面板每次打开都要整份重解析',
+  }),
 ]
 
 /**

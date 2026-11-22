@@ -137,6 +137,26 @@ await check('通道没有历史接口：如实说补不了，不假装成功', a
   assert.match(result.reason, /历史/)
 })
 
+await check('补回的记录不进重复闸门：turn 才认领得到要回复的那条', async () => {
+  // 回归：backfill 先 logEvent({backfilled:true}) 再回调 turn.handle，
+  // 而 claimMessage 首次调用会从 events.jsonl 回填。若回填把补回记录算「见过」，
+  // turn 就把正要回复的那条当重复丢弃 —— 主人私聊因此装死。
+  const { runtime } = open()
+  const event = runtime.decide({
+    source: SOURCE.CHANNEL, kind: KIND.MESSAGE, scope: SCOPE.PRIVATE,
+    from: OWNER, text: '在吗', at: BASE - 30_000, messageId: 'm-restored',
+  }).event
+  runtime.logEvent(event, { backfilled: true })
+  const normal = runtime.decide({
+    source: SOURCE.CHANNEL, kind: KIND.MESSAGE, scope: SCOPE.GROUP,
+    from: '20002', text: '普通消息', at: BASE - 20_000, messageId: 'm-normal',
+    payload: { groupId: '555' },
+  }).event
+  runtime.logEvent(normal)
+  assert.equal(runtime.claimMessage('m-restored'), true, '补回的这条要能被认领，不能一上来就是重复')
+  assert.equal(runtime.claimMessage('m-normal'), false, '正常落盘的仍算见过，重复投递照旧拦住')
+})
+
 for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
 
 console.log(`\n${failed.length ? '✗' : '✓'} 掉线补回用例：${passed} 项通过`)

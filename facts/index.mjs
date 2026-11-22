@@ -34,6 +34,7 @@ export {
   has,
   kindOf,
   needsReply,
+  textOf,
 } from './event.mjs'
 
 export { USAGE_SOURCES, splitUsage, Usage } from './usage.mjs'

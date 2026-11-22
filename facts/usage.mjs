@@ -264,6 +264,8 @@ export class Usage {
         calls,
         source,
         model: modelNameOf(meta.model),
+        // 思考档位一并落盘：不然「这周为什么贵」只能看到模型名，看不出是不是被调到了 max。
+        effort: String((meta?.model && typeof meta.model === 'object' ? meta.model.effort : '') || meta?.effort || ''),
         conversation: String(meta.conversation || ''),
       })
     }
@@ -301,6 +303,39 @@ export class Usage {
     // 早先这里在「今天没记录」时退回了内存累计，于是把昨天的钱算进了今天 ——
     // 用户看到的是「今天还没说话就已经花了 1 块」，而这种错很难被发现。
     return this.#sum(this.#usageRowsSince(since), at)
+  }
+
+  /**
+   * 今天按「模型 + 思考档位」拆账。
+   *
+   * 账本按天只存 input/output/calls/cost，没有模型维度，所以这里回到审计原始行去数。
+   * 用途很具体：面板上要能一眼看出「今天到底是 flash 还是别的、档位是默认还是 max」——
+   * 光看总额永远对不出来。
+   */
+  byModel(at = this.now()) {
+    // 只依赖审计行，不依赖账本文件：账本里本来就没有模型维度。
+    if (!this.journal) return []
+    let rows = []
+    try {
+      rows = this.#usageRowsSince(this.#dayStart(at))
+    } catch {
+      return []
+    }
+    const buckets = new Map()
+    for (const row of rows) {
+      const name = String(row?.model || '未知')
+      const effort = String(row?.effort || '')
+      const key = `${name}|${effort}`
+      const one = buckets.get(key) || { model: name, effort, calls: 0, input: 0, output: 0, cost: 0 }
+      // 一次推理摊成多行时只有第一行带 calls，其余是 0；缺字段的老记录按 1 算。
+      const counted = Number.isFinite(Number(row?.calls)) ? Number(row.calls) : 1
+      one.calls += Math.max(0, counted)
+      one.input += Math.max(0, Number(row?.input) || 0)
+      one.output += Math.max(0, Number(row?.output) || 0)
+      one.cost += Math.max(0, Number(row?.cost) || 0)
+      buckets.set(key, one)
+    }
+    return [...buckets.values()].sort((a, b) => b.calls - a.calls)
   }
 
   /**

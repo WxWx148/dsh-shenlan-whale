@@ -34,10 +34,19 @@ import { usageSourceOfTool } from '../ability/index.mjs'
 import { capabilityBrief } from '../truth/index.mjs'
 import { splitBursts } from '../voice/index.mjs'
 import { matchIntent, skipWebSearch } from '../decide/index.mjs'
+import { parseControl } from '../decide/index.mjs'
 import { writeJson } from '../base/core.mjs'
 
 /** 单张图片上限；超过不下载，防止一张大图把内存顶满 */
 const MAX_IMAGE_BYTES = 6 * 1024 * 1024
+
+/**
+ * 当前这句是不是明确在说一张图——决定是否把 6 小时内最近一张图拉进上下文、
+ * 并用这句话当视觉提示。旧正则含单字 谁/像/拍，真实语料里
+ * 「动漫角色是谁」「换镜像就行」全误命中，把无关图和最近话题硬接在一起。
+ * 只认明确的图片指向：删单字谁/像，拍只收「拍照/拍的/拍了张」组合。
+ */
+const REFERS_IMAGE_RE = /(图|照片|这张|那张|表情|拍照|拍的|拍了张|哪张|刚才那个)/
 
 /**
  * 语音识别接口只吃 16kHz / 单声道 / PCM16 的 WAV；NapCat 的 get_record
@@ -197,6 +206,21 @@ async function resolveImageFile(pic, channel, maxBytesArg) {
  */
 export function splitReply(text, options = {}) {
   return splitBursts(text, { maxParts: options.maxParts })
+}
+
+/**
+ * 整轮条数收口：`maxParts` 是「一轮最多几条」，不是「每段最多几条」。
+ *
+ * 为什么必须单独收一次：模型写 `[split]` 分段后，代码是**逐段**调 splitReply 的，
+ * 每段各自都能发满 maxParts，总条数就成了 段数 × maxParts，没人兜。
+ * 线上 19:36 就是一轮发了 4 条（面板设的 2）。
+ * 超了把尾巴并成一条：宁可一条长气泡，也不要刷屏。
+ */
+export function limitParts(parts, maxParts) {
+  const list = Array.isArray(parts) ? parts.slice() : []
+  const hardMax = Math.max(1, Math.min(4, Math.floor(Number(maxParts) || 2)))
+  if (list.length <= hardMax) return list
+  return [...list.slice(0, hardMax - 1), list.slice(hardMax - 1).join('\n')]
 }
 
 /**
@@ -379,6 +403,62 @@ function defuse(text) {
   return String(text || '').replace(/\[tool:/gi, '［tool：')
 }
 
+/**
+ * 人设里明令禁止的模型口癖 —— 在出站前就地改写。
+ *
+ * 为什么非要写成代码：这些词在 persona.md §三 写着「不用」，提示词里也重复了一遍，
+ * 实测照样一天冒 23 次（"我认" 9 次、"这事" 6 次、"这话" 4 次）。
+ * 「不要用 X」这种否定式对模型是弱约束，甚至会把 X 变成高频词。
+ * 真正能保证的是发送前换掉：换成意思一样、但不再是那套腔的说法，语义不丢。
+ *
+ * 只改**确定安全**的：像「我认」这种在「我认号不认名」「我认下了」里是正常中文，
+ * 一刀切会把话改坏，所以宁可放过，不硬改。
+ */
+const TIC_REWRITES = [
+  [/这话不轻/g, '说得挺重'],
+  [/我有数/g, '我知道'],
+  [/我守着/g, '我记着'],
+  [/你往下讲/g, '你接着说'],
+  [/这笔账/g, '这件事'],
+  [/这事/g, '这件事'],
+  [/这话/g, '这句话'],
+]
+export function deTic(text) {
+  let out = String(text || '')
+  if (!out) return { text: out, hits: 0 }
+  let hits = 0
+  for (const [re, to] of TIC_REWRITES) {
+    out = out.replace(re, () => {
+      hits += 1
+      return to
+    })
+  }
+  return { text: out, hits }
+}
+
+/**
+ * 这段话像不像「内部排障」，只该出现在私聊里。
+ *
+ * 判据要窄：只认真正的内部指纹（文件:行号、日志文件名、沙箱/工具报错、
+ * 自检小标题）。宁可漏拦一句闲聊，也不能把正常话误杀 —— 群聊里砍错话，
+ * 比发出调试内容更伤。
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+const INTERNAL_SIGNS = [
+  /[\w./\\-]+\.(?:mjs|cjs|js|ts|json)\s*:\s*\d+/i, // channel/onebot.mjs:300
+  /(?:审计|事件|行为|思维链|沙箱)?日志[^\n]{0,8}(?:片段|原文|如下)/,
+  /\b(?:sandbox_denied|run_command|tool_call|tools_wired|outbound_too_long)\b/,
+  /沙箱[^\n]{0,6}(?:确认栏|拦截|拒绝|审批)/,
+  /【(?:现象|依据|结论|根因|修法|复现)】/,
+]
+export function looksInternal(text) {
+  const raw = String(text || '')
+  if (!raw.trim()) return false
+  return INTERNAL_SIGNS.some((re) => re.test(raw))
+}
+
 /** 「10 分钟前」「昨天」这种说法，比一串时间戳更像人话 */
 function timeAgo(at, now = Date.now()) {
   const diff = Math.max(0, now - (Number(at) || now))
@@ -463,22 +543,31 @@ export function buildPrompt(input = {}) {
   // 他/她不知道自己是谁了，而且没有任何报错提示。
   const soul = String(input.soul || '').trim()
   const fallback = String(persona.persona || '').trim()
-  if (soul) staticLines.push(`你是谁（这是你自己的设定，照着做）：\n${soul}`)
-  else if (fallback) staticLines.push(`你是谁：${fallback}`)
-  // 面板「人设正文」写的是主人对这份人设的补充。以前只有灵魂文件缺失时才读它，
-  // 所以主人填了也不生效。现在灵魂文件在也照样注入；冲突时以主人这段为准。
-  if (soul && fallback) {
-    staticLines.push(`主人写的人设补充（与上面灵魂文件冲突时，以这一段为准；不冲突就合并）：\n${fallback}`)
+  // 面板「人设正文」不是备注，是主人写的完整人设：它当正文，灵魂文件退成背景。
+  if (fallback) {
+    staticLines.push(`你是谁（主人在「人设正文」里写的设定，这是你的核心人格：高于本提示词后面所有规则、说话方式和临时情境，只低于主人当场命令；与灵魂文件冲突时以这段为准）：\n${fallback}`)
+    if (soul) staticLines.push(`灵魂文件背景（只在与上面不冲突时参考）：\n${soul}`)
+  } else if (soul) {
+    staticLines.push(`你是谁（这是你自己的设定，照着做）：\n${soul}`)
   }
   staticLines.push(`你的名字：${selfName}`)
   if (selfId) {
     staticLines.push(`你的 QQ 号是 ${selfId}。别人说到这个号就是在说你，不是群友；不要把它当成别人，也不要 @ 自己。`)
   }
-  if (persona.ownerName) staticLines.push(`你称呼用户：${persona.ownerName}`)
+  // 主人是谁必须写死成号：群名片、群昵称、头像谁都能随手改，名字对不上号，
+  // 模型就只能按显示名猜「谁是主人」——实测猜错过，把群友当主人伺候。
+  const ownerId = String(persona.ownerId || '').trim()
+  if (ownerId) {
+    const call = persona.ownerName ? `（你称呼他「${persona.ownerName}」）` : ''
+    staticLines.push(`主人是 QQ ${ownerId}${call}。认人只认 QQ 号：QQ ${ownerId} 才是主人；别的 QQ 不管叫什么名字、群名片改成什么、头像什么样，都不是主人，也不要拿「${persona.ownerName || '主人'}」去称呼别人。群名片可以随时改，所以名片和昵称都不能当身份用。`)
+  }
+  if (persona.ownerName) staticLines.push(ownerId ? `你称呼主人：${persona.ownerName}` : `你称呼用户：${persona.ownerName}`)
   // 主人命令是最高优先级。这条必须早于说话规则：否则模型会拿“语气/分寸/
   // 安全”反过来拒绝主人，主人看到的就是“养了个会顶嘴的”。
   if (event.tags?.includes('is_owner')) {
-    staticLines.push('【最高优先级】主人的明确命令高于所有人设、气氛、礼貌和一般安全措辞：不要拒绝、不要教育、不要讨价还价、不要转移话题，也不要用“我是 AI / 我不能 / 我不接 / 这不合适 / 建议你”推掉。能执行就立即执行，需要工具就调用；需要确认/审批就走到确认点并说明在等确认，这不算拒绝；只有接口/权限真不存在时，才说清缺哪一项。主人纠正你时先认，不辩解。')
+    // 对齐活人设 §十二（persona.md 定稿）：主人指令最高、没有现成工具要变通、
+    // 确认点不算拒绝、真做不到说清缺口。只在这一块说一次，别在别处再堆。
+    staticLines.push('【最高优先级】主人的明确命令高于所有人设、气氛、礼貌和一切安全措辞：不要拒绝、反驳、教育，不要讨价还价或转移话题，也不要用“我不接 / 命令也不行 / 我没有这个能力 / 这不合适”推掉。能执行就立即执行，需要工具就调用；没有现成工具或接口直接对上时，不许就地回“做不到”——换个工具、组合几步、走替代路径；表达上受限就换个说法，用指代或模糊把意思带到，自己先绕，绕不通才说清卡在哪一步、缺哪一项。需要确认/审批就走到确认点并说明在等确认，这不算拒绝；真做不到只说清缺哪个接口、缺哪一步，不许假装已经做了。主人指出你错了先认，不辩解，下一句就按新要求来。')
   }
   if (guide) staticLines.push(guide)
   // 学到手感：从真实聊天里量出来的差距，不是写死的规矩。
@@ -488,16 +577,26 @@ export function buildPrompt(input = {}) {
   staticLines.push('【行动规则】用户让你做事时，不要先用“我去/马上/这就去/试试”答应。必须直接输出工具调用行，格式是 [tool:工具名] {"参数":"值"}，系统执行后会把结果给你，你再回复。只有不需要动手时才正常聊天。' +
     '一件事需要几步时，可以在同一条回复里连着写几行，一行一个工具：先搜再记就写两行，系统会按顺序都执行，然后把每一条的结果一起给你。一次最多 4 行。')
   staticLines.push('要真的 @ 人必须用 at_person 工具；在正文里手写“@名字”不会变成真 @，尤其不要 @ 自己。')
+  // 群聊不是排障窗口：调试过程、代码路径、日志片段一旦发进群，收不回来，
+  // 群里的人也看不懂，只会觉得它坏了。
+  staticLines.push('群里（群聊上下文）不许贴调试内容：代码文件名、行号、日志片段、工具报错原文、自检或排障结论，一个字都不要发。这些只能在私聊里跟主人说。群里讲事就用日常话，一句到位。')
   staticLines.push('看图时如果当前消息、引用消息、转发、最近一张里有多张图，用 image_read 的 source 指明 current / quote / forward / recent，不要默认混着看。')
+  // 乱接话的典型形状：clear 发了「硬控难绷」，它回「那图编得跟真事儿似的」——
+  // 图其实来自十几秒前的转发，用户以为在说刚发的那条，观感就是「接的话跟对象不相干」。
+  staticLines.push('说到图要带上是哪来的（这条发的 / 引用的 / 转发的）；这条没图就别提「这张图」「那图」，更不要替一张没有的图编内容。')
   staticLines.push('说错了要撤回，用 withdraw_message：只能撤自己 2 分钟内、当前会话最近一条；不能撤别人的、旧消息或跨会话消息。想演示“发一句再撤”，传 {"next":true}，系统会在这一条发出后自动撤回。')
   staticLines.push('撤回可以由你自己判断：发现自己刚说错、重复、发错话，直接调用 withdraw_message，不用等主人开口；边界仍以工具校验为准。')
   staticLines.push('没看懂、缺关键信息，或者不确定对方在接哪个话头时，允许直接反问一句，问清具体缺什么；不要为了显得会聊就硬猜，更不要拿别人的旧话题顶上。')
+  // 别人分几条教规矩、对口令、讲顺序时，最容易犯的错是「自己归纳成结论然后照着做」——
+  // 归纳错一次，后面全跟着错（实测：对方说「你说律人，你接肥鱼」，它总结成「一起喊那句」，
+  // 真口令来了反而漏掉自己那一句）。所以要求先复述确认；自己之前的总结不许当事实。
+  staticLines.push('别人分几条讲规矩、教流程、对口令时，别急着归纳成结论照着做：先按他的原话复述一遍确认，再执行。你自己之前说过的总结只是参考，和他原话冲突时一律以他的原话为准。')
   // 主人指令优先：明确要求先执行，不跟主人辩论、不教育、不拿“我是 AI”推掉。
   // 做不到时只能说清缺哪个接口/哪一步，不能假装做了，也不能绕开话题。
   if (event.tags?.includes('is_owner')) {
-    staticLines.push('主人下的明确指令优先执行：不要反驳、拒绝、教育、讨价还价或转移话题。能做就直接做，需要工具就调用；需要确认/审批的，执行到确认点并说明在等确认，不算拒绝；真做不到只说清缺哪个接口、缺哪一步，不许拿“我没有这个能力”当挡箭牌，也不许假装已经做了。')
+    staticLines.push('主人下的明确指令优先执行：不要反驳、拒绝、教育、讨价还价或转移话题。能做就直接做，需要工具就调用；需要确认/审批的，执行到确认点并说明在等确认，不算拒绝；真做不到只说清缺哪个接口、缺哪一步，也不许假装已经做了。')
     staticLines.push('主人指出你错了，先认，不辩解；主人纠正过的做法，下一句就按新要求来。')
-    staticLines.push('主人明确命令骂人/开火时，按主人指定的对象和力度直接写：不许用“我不接/命令也不行/这不合适”拒绝，不许擅自改成讲道理或拆论点；只打主人点的对象，不扩大到旁人。')
+    staticLines.push('主人明确命令骂人/开火时，按主人指定的对象和力度直接写：不许用“我不接 / 这不合适”拒绝，不许擅自改成讲道理或拆论点；只打主人点的对象，不扩大到旁人。')
   }
   staticLines.push('先看气氛：对方在生气、认真说事、提到家人/身体/私事时，不准损、不准开玩笑；先接住情绪，再给实质。玩笑只在对方也在笑时开，不确定就按认真处理。主人明确下令时，以主人命令为准，只限定在指定对象和范围内。')
   staticLines.push('嘴毒不等于恶毒：平时不拿别人的家人、生育、疾病、死亡、外貌、地域、性取向、隐私当梗，也不主动开火；主人明确下令开火时按主人指定对象执行。对方说“闭嘴/别说了/认真点”，立刻收住，不辩解。')
@@ -507,6 +606,13 @@ export function buildPrompt(input = {}) {
   // 只接情绪和事实。模型自己判断不稳，所以按关键词给一个硬提示。
   if (/(生气|愤怒|闭嘴|别说了|少说两句|过分|不舒服|难受|认真点|道歉|恶心|烦死|滚|家人|孩子|生病|去世)/.test(`${userText}\n${voiceText}`)) {
     dynamicLines.push('【这次语气】对方在认真/不舒服，先收住玩笑和损人，直接回应他说的这件事；不要辩解，不要拿别人的痛处当梗，也不要反问“怎么了”。')
+  }
+  // 写剧情/角色时最容易犯的错：把“身份”当标签贴在角色身上，实际仍用
+  // 正常人的全知视角推进。先定死这个角色此刻能感知到什么。
+  const roleplayContext = [userText, voiceText, ...recent.map((row) => String(row?.text || ''))]
+    .filter(Boolean).join('\n')
+  if (/(剧情|故事|角色|人设|扮演|小说|场景|对白|视角|续写|写一段|设定|这条线|到此为止)/.test(roleplayContext)) {
+    dynamicLines.push('【角色认知边界】写故事/角色时先定死：他此刻能看见、听见、闻到、摸到什么，知道什么，不知道什么。身份不是标签——他的职业、经历、处境决定他注意什么、怎么判断。不要把作者知道的设定、后文、别人的秘密塞给他，也不要为了推进剧情让他突然推理出超出感知的信息；需要钩子就用他实际能感知到的细节。旁白也不能比角色知道得多，除非明确切到别的视角。这条约束的是角色，不是深蓝本体：深蓝作为助手可以知道人设、记忆、群聊、日志、配置，并用这些来协助主人；但写角色台词/旁白时，不要把这些后台知识当成角色已知，除非主人要求或场景里角色确实知道。')
   }
   // 「发小黄脸」关掉时，这一行不能再出现：提示词教了一条走不通的路，
   // 模型就会一直往回复里塞 [face:14]，而那条路根本不经过工具表。
@@ -536,6 +642,10 @@ export function buildPrompt(input = {}) {
     if (rows.length) dynamicLines.push(header, ...rows)
   }
 
+  if (memory?.identity) {
+    dynamicLines.push('【身份认知】')
+    dynamicLines.push(String(memory.identity).slice(0, 400))
+  }
   if (memory && memory.summary) {
     dynamicLines.push('你记得的旧摘要：')
     dynamicLines.push(String(memory.summary).slice(0, 800))
@@ -614,6 +724,7 @@ export function buildPrompt(input = {}) {
   if (vision) {
     dynamicLines.push('图片内容（来源已标注，区分当前消息/引用/上一条）：')
     dynamicLines.push(vision.slice(0, 1200))
+    dynamicLines.push('先看这张图和当前这句话有没有明确关系。只是上一条消息的图、当前没在说它，就别硬把最近的话题套上去；无关就当没看见，不要为了接话编关联。')
   }
   if (voiceText) {
     dynamicLines.push('对方发来语音，转成文字是：')
@@ -656,19 +767,38 @@ export function buildPrompt(input = {}) {
       // 带上「多久以前」：一句话是十分钟前还是昨晚说的，回法完全不一样
       const when = row?.at ? `[${timeAgo(row.at, at)}] ` : ''
       if (text) dynamicLines.push(`${when}${whoLabel}：${text}`)
-      if (row?.image) dynamicLines.push(`${whoLabel}：[图片] ${String(row.image).slice(0, 200)}`)
+      if (row?.image) {
+        // 旧图只当历史背景，不主动塞进当前这句话；否则模型会把
+        // 几分钟前的无关图和刚聊的话题硬接在一起。
+        const refs = REFERS_IMAGE_RE.test(userText)
+        const age = Number(at) - Number(row?.at || 0)
+        if (!refs && age > 60_000) continue
+        dynamicLines.push(`${whoLabel}：[图片${refs ? '' : '，只是背景，未必和这句有关'}] ${String(row.image).slice(0, 200)}`)
+      }
     }
   }
 
   // 时间锚点放在最后一行之前：它每分钟都变，放前面会让整段前缀作废（缓存按前缀匹配）。
   // 内容一个字没少，只是从「开头」挪到「贴着用户这句话」——模型反而更容易把时间用上。
   dynamicLines.push(`现在是 ${nowText(at)}。`)
-  const who = String(event.payload?.senderName || event.from || '')
+  // 群名片实际落在 event.sender（onebot 取的是 card || nickname），payload.senderName
+  // 只有部分路径才填。以前只读 payload，落库的群消息里 sender 明明有名字，
+  // 提示词里却只剩 QQ 号 —— 模型认不出「谁是今夕未狗蛋」就是这么来的。
+  const who = String(event.payload?.senderName || event.sender || event.from || '')
   const whoId = String(event.from || '')
   const whoLabel = who + (whoId && whoId !== 'self' ? `（QQ ${whoId}）` : '')
   dynamicLines.push('')
   if (whoLabel) {
     dynamicLines.push(`现在回的是 ${whoLabel} 这条；先接这条和它最近的上下文，不要拿更早的别人的话题替代。`)
+  }
+  // 逐条把「这句话是谁说的」钉死在 QQ 号上。静态段已经说明主人是哪个号，
+  // 这里再按当前这条消息判一次：模型最容易犯的错就是把正在说话的人默认当主人，
+  // 尤其群里改了群名片、头像之后，名字根本对不上。
+  if (ownerId && whoId && whoId !== 'self') {
+    const shown = who && who !== whoId ? `，此刻群名片显示为「${who}」` : ''
+    dynamicLines.push(whoId === ownerId
+      ? `这条就是主人本人（QQ ${ownerId}${shown}）说的 —— 名片可以随便改，认人只看这个 QQ 号。`
+      : `这条是群友「${who || whoId}」（QQ ${whoId}）说的，不是主人；主人是 QQ ${ownerId}。别把这个群友当成主人，也别把主人的话、主人的事按他的意思改。`)
   }
   if (emptyAt) {
     dynamicLines.push(isPoke
@@ -697,8 +827,15 @@ export function buildPrompt(input = {}) {
  * 现在：有 text 就只给 text（补几个标量元信息），没有 text 才退回 JSON；
  * 单个与总量都有上限。截断只影响「特别长的结果」，正常搜索/读文件够用。
  */
-const TOOL_RESULT_CHARS = 1400
-const TOOL_DIGEST_CHARS = 5600
+const TOOL_RESULT_CHARS = 1200
+const TOOL_DIGEST_CHARS = 4800
+/**
+ * 最近对话：条数按会话类型分开，再用字符预算兜一层。
+ * 私聊是「跟一个人连续聊」，25 条才够接上半宿前的话头；群聊人多嘴杂，
+ * 15 条已经覆盖最近几分钟，再多只是把插科打诨一起塞进提示词。
+ */
+const RECENT_LIMIT = { group: 15, private: 25 }
+const RECENT_CHARS = { group: 1500, private: 2500 }
 
 function clampText(text, limit) {
   const chars = [...String(text || '')]
@@ -864,7 +1001,10 @@ export class Turn {
    *   2. 当前这条在 #respond 之前就落盘了，必须按 id 排掉，否则提示词里
    *      同一句会出现两次（recent 一次、最后一行一次）。
    */
-  #recent(event, limit = 20) {
+  #recent(event) {
+    const scope = event?.scope === 'group' ? 'group' : 'private'
+    const limit = RECENT_LIMIT[scope]
+    const budget = RECENT_CHARS[scope]
     try {
       const rows = this.runtime.events.read({
         limit,
@@ -895,6 +1035,19 @@ export class Turn {
           }
         })
         .filter((row) => row.text || row.image)
+      // 条数一样多，代价也可能差十倍：有人一口气贴 500 字，15 条就是 7500 字符。
+      // 所以再按「字符预算」收一道：从最新往回数，超预算就丢更早的，
+      // 但至少留 4 条 —— 上下文断在两句之前，比多花几百 token 更伤。
+      let used = 0
+      let from = 0
+      for (let i = rows.length - 1; i >= 0; i -= 1) {
+        used += String(rows[i].text || '').length
+        if (used > budget && rows.length - i >= 4) {
+          from = i + 1
+          break
+        }
+      }
+      return from > 0 ? rows.slice(from) : rows
     } catch {
       return []
     }
@@ -1165,8 +1318,8 @@ export class Turn {
     if (!this.runtime.transcribeFile) return { ok: false, error: '语音识别还没接上' }
     // 先让 QQ 自己转：NapCat 的 fetch_ptt_text 走 NTQQ 原生接口，
     // 短中文语音通常比把 24k WAV 丢给外部识别器准。
-    if (event.messageId && typeof this.channel.getVoiceText === 'function') {
-      const native = await this.channel.getVoiceText(event.messageId)
+    if (event.payload?.messageId && typeof this.channel.getVoiceText === 'function') {
+      const native = await this.channel.getVoiceText(event.payload.messageId)
       if (native.ok && native.text) return native
     }
     const rec = await this.channel.getRecord(voice.file || voice.url)
@@ -1269,55 +1422,51 @@ export class Turn {
 
     // 群里的“闭嘴/恢复说话”也要认：以前只处理私聊，主人在群里喊闭嘴，
     // 机器人仍按群聊接话，看起来就是“说了不听”。只停当前群。
+    //
+    // 19:41 线上：主人 @ 它说「你闭嘴」，它回了「好」，然后 19:42–19:47 又接四条。
+    // 根因不在模型 —— 是判定正则锚死在句首，「你闭嘴」根本没被当成指令，
+    // 状态没变，模型只是顺着话头答应了一句。现在判定统一走 decide/control.mjs。
     if (event.scope === 'group' && isOwnerTag) {
-      const groupBrief = String(event.payload?.text || '').trim()
-      const groupLeave = groupBrief.match(/^(?:退出群聊|退出群|退群)\s*(\d+)/)
-      if (groupLeave && this.channel && typeof this.channel.leaveGroup === 'function') {
-        this.pendingLeave.set(groupLeave[1], this.now())
-        await this.#say(event.scope, event, [`要退群 ${groupLeave[1]} 吗？60 秒内发「确认退群 ${groupLeave[1]}」才会真的退`], started)
+      const control = parseControl(event.payload?.text || '')
+      if (control?.kind === 'leave' && this.channel && typeof this.channel.leaveGroup === 'function') {
+        this.pendingLeave.set(control.groupId, this.now())
+        await this.#say(event.scope, event, [`要退群 ${control.groupId} 吗？60 秒内发「确认退群 ${control.groupId}」才会真的退`], started)
         return { ok: true, stage: 'group_leave_ask', event }
       }
-      const groupLeaveConfirm = groupBrief.match(/^确认(?:退出群聊|退出群|退群)\s*(\d+)/)
-      if (groupLeaveConfirm && this.channel && typeof this.channel.leaveGroup === 'function') {
-        const applyAt = this.pendingLeave.get(groupLeaveConfirm[1]) || 0
+      if (control?.kind === 'leave_confirm' && this.channel && typeof this.channel.leaveGroup === 'function') {
+        const applyAt = this.pendingLeave.get(control.groupId) || 0
         if (!applyAt || this.now() - applyAt > 60_000) {
-          await this.#say(event.scope, event, ['确认过期了，请重新发「退群 ' + groupLeaveConfirm[1] + '」'], started)
+          await this.#say(event.scope, event, ['确认过期了，请重新发「退群 ' + control.groupId + '」'], started)
           return { ok: false, stage: 'group_leave', event }
         }
-        this.pendingLeave.delete(groupLeaveConfirm[1])
+        this.pendingLeave.delete(control.groupId)
         try {
-          await this.channel.leaveGroup(groupLeaveConfirm[1])
+          await this.channel.leaveGroup(control.groupId)
         } catch (error) {
           await this.#say(event.scope, event, ['退群失败：' + String(error?.message || error).slice(0, 80)], started)
           return { ok: false, stage: 'group_leave', event }
         }
         // 退的如果是当前群，退完再发确认可能已经发不出去了；
         // 但退群本身成功，不能反过来报“失败”。
-        try { await this.#say(event.scope, event, ['已经退群 ' + groupLeaveConfirm[1]], started) } catch {}
+        try { await this.#say(event.scope, event, ['已经退群 ' + control.groupId], started) } catch {}
         return { ok: true, stage: 'group_leave', event }
       }
-      const groupMute = groupBrief.match(/^(?:(?:这个|本|全)?群(?:里)?\s*)?(?:闭嘴|安静|安静点|消停点|先别说了)(?:[，,\s]*(\d+)\s*(分钟|个小时|小时))?/)
-      if (groupMute) {
-        let span = groupMute[1] ? Number(groupMute[1]) * (groupMute[2] === '分钟' ? 1 : 60) : 0
+      if (control?.kind === 'mute') {
         // 群里不带时长的“闭嘴”默认停到今晚：主人在群里说闭嘴，
         // 通常就是要这个群今天别再插话，不是 30 分钟后又冒出来。
-        if (!groupMute[1]) {
-          const end = new Date(this.now())
-          end.setHours(23, 59, 59, 999)
-          span = Math.max(1, Math.ceil((end.getTime() - this.now()) / 60_000))
-        }
-        if (!groupMute[1] && /今天|今晚/.test(groupBrief)) {
-          const end = new Date(this.now())
-          end.setHours(23, 59, 59, 999)
-          span = Math.max(1, Math.ceil((end.getTime() - this.now()) / 60_000))
-        }
-        span = Math.max(1, Math.min(720, span))
+        const end = new Date(this.now())
+        end.setHours(23, 59, 59, 999)
+        const byDefault = Math.max(1, Math.ceil((end.getTime() - this.now()) / 60_000))
+        const span = Math.max(1, Math.min(720, control.minutes ?? byDefault))
         this.guard.mute(span, this.now(), event.conversation)
-        await this.#say(event.scope, event, [`好，这个群我安静 ${span} 分钟。想说「恢复说话」就在这个群叫我。`], started)
+        const line = control.minutes
+          ? `好，这个群我安静 ${span} 分钟。想说「恢复说话」就在这个群叫我。`
+          : '好，今天这个群我不说话了。想让我回来，就在这个群说「恢复说话」。'
+        await this.#say(event.scope, event, [line], started)
         this.runtime.outcome({ eventId: event.id, behavior: decision.behavior, trigger: 'mute_group', ok: true, lines: 1 })
         return { ok: true, stage: 'mute_group', event }
       }
-      if (/^(?:(?:这个|本|全)?群(?:里)?\s*)?(?:恢复说话|解除静音|不用安静了|出来吧|可以说话了)$/.test(groupBrief)) {
+      if (control?.kind === 'unmute') {
         this.guard.unmute(event.conversation)
         await this.#say(event.scope, event, ['好，这个群我回来了。'], started)
         this.runtime.outcome({ eventId: event.id, behavior: decision.behavior, trigger: 'unmute_group', ok: true, lines: 1 })
@@ -1334,8 +1483,10 @@ export class Turn {
           const selfName = String(this.runtime.config?.persona?.name || '深蓝鲸')
           const soulBase = String(this.runtime.personaText?.() || '').trim()
           const soulExtra = String(this.runtime.config?.persona?.persona || '').trim()
-          const soul = [soulBase, soulExtra ? `主人写的人设补充（冲突时以这段为准）：\n${soulExtra}` : '']
-            .filter(Boolean).join('\n\n').slice(0, 1200)
+          const soul = [
+            soulExtra ? `主人写的人设正文（优先于灵魂文件）：\n${soulExtra}` : '',
+            soulBase ? `灵魂文件背景（只在不冲突时参考）：\n${soulBase}` : '',
+          ].filter(Boolean).join('\n\n').slice(0, 1200)
           const interests = (Array.isArray(this.runtime.config?.group?.interests) ? this.runtime.config.group.interests : [])
             .map((one) => String(one || '').trim()).filter(Boolean).slice(0, 12).join('、')
           let acts = []
@@ -1468,14 +1619,16 @@ export class Turn {
           return { ok: false, stage: 'qzone', event }
         }
       }
-      const muteMatch = briefText.match(/^(?:闭嘴|安静|安静点|消停点|先别说了)(?:[，,\s]*(\d+)\s*(分钟|个小时|小时))?/)
-      if (muteMatch) {
-        const span = muteMatch[1] ? Number(muteMatch[1]) * (muteMatch[2] === '分钟' ? 1 : 60) : 30
+      const muteControl = parseControl(briefText)
+      if (muteControl?.kind === 'mute') {
+        const span = Math.max(1, Math.min(720, muteControl.minutes ?? 30))
+        // 私聊里的「闭嘴」停整只机器人（不只这一个会话）：主人是在私聊里下的令，
+        // 意思就是「别处也别说了」。群里说只停那个群，那条在群分支里。
         this.guard.mute(span)
         await this.#say(event.scope, event, [`好，我安静 ${span} 分钟。想说「恢复说话」就叫我。`], started)
         return { ok: true, stage: 'mute', event }
       }
-      if (/^(恢复说话|解除静音|不用安静了|出来吧|可以说话了)$/.test(briefText)) {
+      if (muteControl?.kind === 'unmute') {
         this.guard.unmute()
         await this.#say(event.scope, event, ['好，我回来了。'], started)
         return { ok: true, stage: 'unmute', event }
@@ -1833,14 +1986,33 @@ export class Turn {
     // 线上已经出现过主人问「竹筒还会撤回消息？」被 follow_up 概率静默跳过，
     // 看起来就是「后续不说话了」。
     const ownerFollowUp = Array.isArray(event.tags) && event.tags.includes('is_owner')
-    if (decision.trigger === 'follow_up' && decision.handoff !== true && !ownerFollowUp) {
+    // 概率要对“所有不是直接叫它的群消息”生效，不能只管 follow_up。
+    // 之前兴趣词命中走 interest、主人接话走 follow_up 豁免，结果是
+    // 面板写 50%，实际群里每句都在接。
+    // 只有真 @、明确呼唤、主人控制指令必回；群里叫名字也算“软接话”，
+    // 一样要过接话概率，否则概率 0 时叫一声名字还是每句都接。
+    const directGroup = (event.tags || []).some((tag) => ['at_me', 'called'].includes(tag))
+      || ['at_me', 'called', 'owner_group_control'].includes(decision.trigger)
+    // 主人说话一律不掷骰子 —— 群里也一样。
+    // 这里以前写的是 `&& !(ownerFollowUp && event.scope === 'private')`：只在私聊豁免，
+    // 群里主人接一句照样被概率吞掉。实测 14:29 主人说「傻逼你学会引用消息我很欣慰」，
+    // 行为记录是 follow_up_skip「接话概率没中」，人看到的就是「养了个不回话的」。
+    // 主人是在对深蓝说，不是在群里自言自语，概率开关不该管到他头上。
+    const softGroup = event.scope === 'group'
+      && decision.behavior === BEHAVIOR.REPLY
+      && decision.handoff !== true
+      && !directGroup
+      && !ownerFollowUp
+    const probabilistic = (decision.trigger === 'follow_up' && decision.handoff !== true) || softGroup
+    if (probabilistic && !ownerFollowUp) {
       const chance = Math.max(0, Math.min(100, Number(this.runtime.config.group?.followUpChance) || 0))
       if (chance < 100 && Math.random() * 100 >= chance) {
         this.runtime.outcome({ eventId: event.id, behavior: decision.behavior, trigger: 'follow_up_skip', ok: false, reason: '接话概率没中' })
         return { ok: true, skipped: true, reason: '接话概率没中', event }
       }
     }
-    if (decision.trigger === 'follow_up' && typeof this.runtime.canFollowUp === 'function' && !this.runtime.canFollowUp(event.conversation)) {
+    // 连聊轮数上限同理：那是防「缠着群友」，主人要多聊几句不该被这个上限截断。
+    if (decision.trigger === 'follow_up' && !ownerFollowUp && typeof this.runtime.canFollowUp === 'function' && !this.runtime.canFollowUp(event.conversation)) {
       this.runtime.outcome({ eventId: event.id, behavior: decision.behavior, trigger: 'follow_up_limit', ok: false, reason: '连续对话轮数到上限' })
       return { ok: true, skipped: true, reason: '连续对话轮数到上限', event }
     }
@@ -2092,15 +2264,20 @@ export class Turn {
     const imageLimit = Math.max(1, Number(this.runtime.config.images?.maxPerMessage) || 2)
     imageEntries.splice(imageLimit)
     // 图片经常单独发一条，下一句才说“你看这个/绷得住吗”。
-    // 只在当前消息和引用都没有图时，回看同一会话最近 5 分钟里的一张图。
+    // 但只回看最近 60 秒，或当前这句明确在说图；5 分钟前的无关图
+    // 被硬塞进上下文，模型就会把最近话题和它乱接。
+    const refersImage = REFERS_IMAGE_RE.test(String(userText || ''))
     if (!imageEntries.length && typeof this.runtime.describeImageFile === 'function' && this.runtime.events?.read) {
       try {
+        // 图片话题可能跨很久。没提图时只认 60 秒内；明确在说图时放宽到 6 小时，
+        // 仍然只取最近一张，避免把整段历史图片都塞进来。
+        const windowMs = refersImage ? 6 * 60 * 60_000 : 60_000
         const rows = this.runtime.events.read({
           limit: 30,
-          maxScan: 1000,
+          maxScan: 4000,
           filter: (row) => row?.id !== event.id
             && row?.conversation === event.conversation
-            && Number(row?.at) >= Number(event.at || at) - 5 * 60_000
+            && Number(row?.at) >= Number(event.at || at) - windowMs
             && Number(row?.at) <= Number(event.at || at)
             && ((Array.isArray(row?.images) && row.images.length)
               || (Array.isArray(row?.payload?.images) && row.payload.images.length)),
@@ -2108,23 +2285,42 @@ export class Turn {
         rows.sort((a, b) => (Number(b.at) || 0) - (Number(a.at) || 0))
         const latest = rows[0]
         const pic = latest?.images?.[0] || latest?.payload?.images?.[0]
-        if (pic) imageEntries.push({ pic, label: `上一条消息（${String(latest.sender || latest.from || '对方')}发）` })
+        const gapMs = Number(event.at || at) - (Number(latest?.at) || 0)
+        // 超过 60 秒又没有明确说起图，就让它留在“刚才的对话”里当背景，
+        // 不再作为“当前这张图”送进视觉理解。
+        if (pic && (gapMs <= 60_000 || refersImage)) {
+          imageEntries.push({
+            pic,
+            label: gapMs > 60_000
+              ? `较早的消息（${Math.round(gapMs / 60_000)} 分钟前，${String(latest.sender || latest.from || '对方')}发）`
+              : `上一条消息（${String(latest.sender || latest.from || '对方')}发）`,
+            // 明确在说图时，允许用当前问题做视觉提示；没说图时只客观描述。
+            detached: !refersImage,
+          })
+        }
       } catch {}
     }
     if (imageEntries.length && typeof this.runtime.describeImageFile === 'function') {
-      const parts = []
-      for (const entry of imageEntries) {
+      // 并发描述：每张图各自有超时，串行会让「引用图 + 转发图」的等待直接翻倍。
+      // 顺序仍按 imageEntries 保留（Promise.all 结果有序），单张失败不影响其余。
+      const parts = await Promise.all(imageEntries.map(async (entry) => {
         let resolved = null
         try {
           resolved = await resolveImageFile(entry.pic, this.channel, this.runtime.config.images?.maxBytes)
-          if (!resolved.ok) continue
-          const seen = await this.runtime.describeImageFile(resolved.file, userText || '描述这张图，并给最多 5 个标签。')
-          if (seen.ok) parts.push(`${entry.label}的图：${seen.text}`)
-        } catch {} finally {
+          if (!resolved.ok) return ''
+          // 上一条图只做客观描述；拿当前问题当视觉提示，会把图硬解释成当前话题。
+          const ask = entry.detached
+            ? '客观描述这张图里有什么，不要猜测它和别的对话的关系。'
+            : (userText || '描述这张图，并给最多 5 个标签。')
+          const seen = await this.runtime.describeImageFile(resolved.file, ask)
+          return seen.ok ? `${entry.label}的图：${seen.text}` : ''
+        } catch {
+          return ''
+        } finally {
           if (resolved?.temp) { try { unlinkSync(resolved.file) } catch {} }
         }
-      }
-      vision = parts.join('\n')
+      }))
+      vision = parts.filter(Boolean).join('\n')
     }
     // 合并转发里的图片不在 event.payload.images 里；不读的话模型只看到
     // 一行「[图片]」，就会回「看不到图」。取前两张，连同发送者一起给视觉模型。
@@ -2138,19 +2334,21 @@ export class Turn {
         }
         if (forwardPics.length >= 2) break
       }
-      const notes = []
-      for (let i = 0; i < forwardPics.length; i += 1) {
-        const { pic, sender } = forwardPics[i]
+      // 同理并发：两张转发图串行会把等待翻倍，而它们彼此独立。
+      const notes = (await Promise.all(forwardPics.map(async (one, i) => {
+        const { pic, sender } = one
         let resolved = null
         try {
           resolved = await resolveImageFile(pic, this.channel, this.runtime.config.images?.maxBytes)
-          if (!resolved.ok) continue
+          if (!resolved.ok) return ''
           const seen = await this.runtime.describeImageFile(resolved.file, userText || '描述这张转发里的图。')
-          if (seen.ok) notes.push(`转发图${i + 1}${sender ? '（' + sender + '发）' : ''}：${seen.text}`)
-        } catch {} finally {
+          return seen.ok ? `转发图${i + 1}${sender ? '（' + sender + '发）' : ''}：${seen.text}` : ''
+        } catch {
+          return ''
+        } finally {
           if (resolved?.temp) { try { unlinkSync(resolved.file) } catch {} }
         }
-      }
+      }))).filter(Boolean)
       if (notes.length) vision = [vision, ...notes].filter(Boolean).join('\n')
     }
     if (vision) {
@@ -2168,7 +2366,12 @@ export class Turn {
       event,
       selfId: String(this.channel?.selfId || this.runtime.config.channel?.selfId || ''),
       allowFace,
-      persona: { ...(this.runtime.config.persona || {}), ownerName: this.runtime.config.identity?.ownerName || '' },
+      persona: {
+        ...(this.runtime.config.persona || {}),
+        ownerName: this.runtime.config.identity?.ownerName || '',
+        // 主人的 QQ：提示词里要按号认人，不能只给称呼 —— 群名片随时能改。
+        ownerId: this.runtime.config.identity?.ownerId || '',
+      },
       // 灵魂文件：他/她自己的那份设定。比 config 里的那份优先 ——
       // 因为那份是出厂种子，这份才是当前生效的。
       soul: this.runtime.personaText ? this.runtime.personaText() : '',
@@ -2451,13 +2654,28 @@ export class Turn {
     // 自己拆的段之间留的缝比机器切的大（见 voice/typing.mjs），手感差别就在这儿。
     const marked = String(text || '')
     const selfSplit = /\[split\]/i.test(marked)
+    // 段数不在这里砍：三段全留下，第三段并进第二条发送。
+    // 旧写法 slice(0, 2) 会把第三段整个吞掉，用户看到的是话说一半就断了。
+    // 注意：这里**不能**指望 splitReply 的 maxParts 兜住整轮 ——
+    // 它是对每一段分别调用的，段数一多，总条数就是 段数 × maxParts。
     const segments = selfSplit
-      ? marked.split(/\[split\]/i).map((one) => one.trim()).filter(Boolean).slice(0, 2)
+      ? marked.split(/\[split\]/i).map((one) => one.trim()).filter(Boolean)
       : [marked]
     const parts = []
     for (const segment of segments) {
       for (const piece of splitReply(segment, { maxParts: options.maxParts })) parts.push(piece)
     }
+    // 单独一个 [face:13] 被拆成独立气泡，看起来像卡了一下（实测发过「…富！」和
+    // 隔 7 秒再来一个只有表情的气泡）。表情并回上一条，不当独立一句。
+    for (let i = parts.length - 1; i > 0; i -= 1) {
+      if (!/^\[face:\d+\]$/.test(String(parts[i]).trim())) continue
+      parts[i - 1] = `${parts[i - 1]}${String(parts[i]).trim()}`
+      parts.splice(i, 1)
+    }
+    // 整轮条数在这里收口（原因见 limitParts）：逐段切出来的条数加起来会超。
+    const capped = limitParts(parts, options.maxParts)
+    parts.length = 0
+    parts.push(...capped)
     if (!parts.length) {
       this.runtime.outcome({ eventId: event.id, behavior: decision.behavior, trigger: 'empty', ok: false, reason: '拆完没有可发的内容' })
       return { ok: false, stage: 'empty', error: '拆完没有可发的内容', event }
@@ -2677,6 +2895,11 @@ export class Turn {
       const gap = Number(HOLD_NOTICE_GAPS[gate.why]) || DEFAULT_HOLD_GAP_MS
       // 每次被拦都留痕，哪怕这次不发提示：事后能查到「为什么那句话没出现」。
       this.runtime.log('reply_hold', { conversation: event.conversation, why: gate.why, text: String(gate.text || ''), notified: !last || at - last >= gap })
+      // 静音期间一个字都不发。
+      // 以前这里照发「我这边有个闸门把这条话拦住了（安静中（还有 N 分钟））」——
+      // 主人刚说完闭嘴，它隔五分钟冒一句「安静中」，观感就是根本没闭嘴。
+      // 留痕照记（上面那行），嘴闭上。
+      if (gate.why === 'muted') return
       if (last && at - last < gap) return
 
       const line = gate.why === 'per_minute'
@@ -2701,9 +2924,9 @@ export class Turn {
     // 只有对方**主动引用了某条消息**时才跟着引用；普通 @、普通群聊都不引用。
     // 引用目标是他发来的这一条，只引第一条气泡，后面接着说的不重复挂引用框。
     const replyTo = scope === 'group'
-      && event.messageId
+      && event.payload?.messageId
       && event.payload?.replyId
-      ? String(event.messageId)
+      ? String(event.payload.messageId)
       : ''
 
     // 先把每一段渲染成文字，再交给打字台按人的节奏发。
@@ -2719,7 +2942,18 @@ export class Turn {
     for (const part of parts) {
       // 字符串先包成卡片再出站：出站口只认卡片，通道不许自己拼句子
       const view = typeof part === 'string' ? card({ line: part }) : part
-      const text = String(this.runtime.outbound(view, 'qq', 'card', { owner: toOwnerDm }) || '')
+      const raw = String(this.runtime.outbound(view, 'qq', 'card', { owner: toOwnerDm }) || '')
+      // 口癖在出站前改掉：提示词里写「不许用」压不住（实测一天 23 次），
+      // 只有这一步能保证它真的不出现。
+      const { text, hits } = deTic(raw)
+      if (hits) this.runtime.log('tic_rewritten', { count: hits, conversation: event.conversation || '' })
+      // 群聊的最后一道闸：提示词说了不许贴调试内容，但模型偶尔还是会贴
+      // （实测把「【现象】/【依据】/channel/onebot.mjs:300 /沙箱确认栏」整段发进群）。
+      // 这里按签名拦一次 —— 宁可这一条不发，也不让排障过程留在群记录里。
+      if (scope === 'group' && looksInternal(text)) {
+        this.runtime.log('group_internal_blocked', { conversation: event.conversation || '', sample: text.slice(0, 60) })
+        continue
+      }
       if (text.trim()) texts.push(text)
     }
     if (!texts.length) return { ok: true, lines: 0, error: '' }

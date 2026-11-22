@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-11-17T22:37:04.627Z",
+  "generatedAt": "2026-11-21T08:09:02.260Z",
   "schema": 1,
   "api": {
     "base": "/api/shenlan",
@@ -174,7 +174,7 @@
           "file": "journal.mjs",
           "path": "base/journal.mjs",
           "dir": ".",
-          "lines": 493,
+          "lines": 575,
           "exports": [
             "Journal",
             "decodeCursor",
@@ -186,7 +186,7 @@
           "file": "log.mjs",
           "path": "base/log.mjs",
           "dir": ".",
-          "lines": 198,
+          "lines": 201,
           "exports": [
             "LEVELS",
             "LEVEL_IDS",
@@ -273,13 +273,16 @@
             "backfillMissed",
             "describeLogin",
             "endpointOf",
+            "ensureOneBotServer",
             "friendlySendError",
             "installFromLauncher",
             "napcatHash",
+            "onebotConfigPath",
             "passwordDigest",
             "planLogin",
             "probeTcp",
             "qrPathOf",
+            "requestKind",
             "resolveInstall",
             "toRaw",
             "uinFromLauncher"
@@ -290,15 +293,17 @@
           "file": "napcat.mjs",
           "path": "channel/napcat.mjs",
           "dir": ".",
-          "lines": 1200,
+          "lines": 1371,
           "exports": [
             "MODE_LABELS",
             "NapCatLogin",
             "ageText",
             "describeLogin",
             "endpointOf",
+            "ensureOneBotServer",
             "installFromLauncher",
             "napcatHash",
+            "onebotConfigPath",
             "passwordDigest",
             "planLogin",
             "probeTcp",
@@ -312,10 +317,11 @@
           "file": "onebot.mjs",
           "path": "channel/onebot.mjs",
           "dir": ".",
-          "lines": 1394,
+          "lines": 1457,
           "exports": [
             "OneBotChannel",
             "friendlySendError",
+            "requestKind",
             "toRaw"
           ],
           "via": "import"
@@ -329,13 +335,16 @@
         "backfillMissed",
         "describeLogin",
         "endpointOf",
+        "ensureOneBotServer",
         "friendlySendError",
         "installFromLauncher",
         "napcatHash",
+        "onebotConfigPath",
         "passwordDigest",
         "planLogin",
         "probeTcp",
         "qrPathOf",
+        "requestKind",
         "resolveInstall",
         "toRaw",
         "uinFromLauncher"
@@ -415,7 +424,7 @@
           "file": "style.mjs",
           "path": "voice/style.mjs",
           "dir": ".",
-          "lines": 327,
+          "lines": 330,
           "exports": [
             "STYLE_PROFILE",
             "hardWrap",
@@ -476,7 +485,7 @@
           "file": "event.mjs",
           "path": "facts/event.mjs",
           "dir": ".",
-          "lines": 260,
+          "lines": 277,
           "exports": [
             "EventTagger",
             "KIND",
@@ -489,7 +498,8 @@
             "kindOf",
             "needsReply",
             "parseWindow",
-            "repairGroupConversations"
+            "repairGroupConversations",
+            "textOf"
           ],
           "via": "import"
         },
@@ -497,7 +507,7 @@
           "file": "index.mjs",
           "path": "facts/index.mjs",
           "dir": ".",
-          "lines": 40,
+          "lines": 41,
           "exports": [
             "EventTagger",
             "KIND",
@@ -513,7 +523,8 @@
             "needsReply",
             "parseWindow",
             "repairGroupConversations",
-            "splitUsage"
+            "splitUsage",
+            "textOf"
           ],
           "via": "import"
         },
@@ -521,7 +532,7 @@
           "file": "usage.mjs",
           "path": "facts/usage.mjs",
           "dir": ".",
-          "lines": 480,
+          "lines": 515,
           "exports": [
             "USAGE_SOURCES",
             "Usage",
@@ -545,7 +556,8 @@
         "needsReply",
         "parseWindow",
         "repairGroupConversations",
-        "splitUsage"
+        "splitUsage",
+        "textOf"
       ]
     },
     {
@@ -573,7 +585,7 @@
           "file": "behavior.mjs",
           "path": "decide/behavior.mjs",
           "dir": ".",
-          "lines": 225,
+          "lines": 230,
           "exports": [
             "BEHAVIOR",
             "BEHAVIOR_LIST",
@@ -613,11 +625,24 @@
           "via": "import"
         },
         {
+          "file": "control.mjs",
+          "path": "decide/control.mjs",
+          "dir": ".",
+          "lines": 141,
+          "exports": [
+            "parseControl",
+            "parseMinutes",
+            "stripAddress"
+          ],
+          "via": "import"
+        },
+        {
           "file": "dedupe.mjs",
           "path": "decide/dedupe.mjs",
           "dir": ".",
-          "lines": 267,
+          "lines": 304,
           "exports": [
+            "DUP_LONG_TEXT_MS",
             "DUP_MSG_MS",
             "DUP_TEXT_MS",
             "Dedupe",
@@ -630,7 +655,7 @@
           "file": "guard.mjs",
           "path": "decide/guard.mjs",
           "dir": ".",
-          "lines": 289,
+          "lines": 298,
           "exports": [
             "Guard",
             "MIN_DELAY_MS"
@@ -641,7 +666,7 @@
           "file": "index.mjs",
           "path": "decide/index.mjs",
           "dir": ".",
-          "lines": 78,
+          "lines": 85,
           "exports": [
             "ATTENTION",
             "AttentionDesk",
@@ -667,12 +692,15 @@
             "matchIntent",
             "mergeTexts",
             "normalize",
+            "parseControl",
+            "parseMinutes",
             "pickGapMs",
             "record",
             "route",
             "sameUtterance",
             "shouldSpeak",
             "skipWebSearch",
+            "stripAddress",
             "textOverlaps"
           ],
           "via": "import"
@@ -726,12 +754,15 @@
         "matchIntent",
         "mergeTexts",
         "normalize",
+        "parseControl",
+        "parseMinutes",
         "pickGapMs",
         "record",
         "route",
         "sameUtterance",
         "shouldSpeak",
         "skipWebSearch",
+        "stripAddress",
         "textOverlaps"
       ]
     },
@@ -747,10 +778,13 @@
           "file": "index.mjs",
           "path": "turn/index.mjs",
           "dir": ".",
-          "lines": 2832,
+          "lines": 3062,
           "exports": [
             "Turn",
             "buildPrompt",
+            "deTic",
+            "limitParts",
+            "looksInternal",
             "needsFullTools",
             "normalizeVoiceWav",
             "parseToolCall",
@@ -765,6 +799,9 @@
       "exports": [
         "Turn",
         "buildPrompt",
+        "deTic",
+        "limitParts",
+        "looksInternal",
         "needsFullTools",
         "normalizeVoiceWav",
         "parseToolCall",
@@ -827,8 +864,9 @@
           "file": "memory.mjs",
           "path": "mind/memory.mjs",
           "dir": ".",
-          "lines": 601,
+          "lines": 611,
           "exports": [
+            "IDENTITY_COGNITION",
             "WhaleMemory",
             "memoryCommand"
           ],
@@ -838,7 +876,7 @@
           "file": "persona.mjs",
           "path": "mind/persona.mjs",
           "dir": ".",
-          "lines": 431,
+          "lines": 435,
           "exports": [
             "CORE_SECTIONS",
             "PersonaBook",
@@ -864,7 +902,7 @@
           "file": "wants.mjs",
           "path": "mind/wants.mjs",
           "dir": ".",
-          "lines": 120,
+          "lines": 128,
           "exports": [
             "addWant",
             "dropWant",
@@ -999,7 +1037,7 @@
           "file": "browser.mjs",
           "path": "ability/browser.mjs",
           "dir": ".",
-          "lines": 443,
+          "lines": 449,
           "exports": [
             "clickIndex",
             "closeSession",
@@ -1185,7 +1223,7 @@
           "file": "skill.mjs",
           "path": "ability/skill.mjs",
           "dir": ".",
-          "lines": 946,
+          "lines": 999,
           "exports": [
             "CATALOG",
             "LIMITS",
@@ -1231,7 +1269,7 @@
           "file": "tools.mjs",
           "path": "ability/tools.mjs",
           "dir": ".",
-          "lines": 2026,
+          "lines": 2099,
           "exports": [
             "calc",
             "createTools",
@@ -1488,7 +1526,7 @@
           "file": "panel-view.mjs",
           "path": "view/panel-view.mjs",
           "dir": ".",
-          "lines": 2386,
+          "lines": 2402,
           "exports": [
             "CARD_PARTS",
             "PAGE_CARDS",
@@ -1571,7 +1609,7 @@
           "file": "capabilities.mjs",
           "path": "truth/capabilities.mjs",
           "dir": ".",
-          "lines": 118,
+          "lines": 122,
           "exports": [
             "CAPABILITY_RULE",
             "CORRECTION_RULE",
@@ -1586,7 +1624,7 @@
           "file": "config.mjs",
           "path": "truth/config.mjs",
           "dir": ".",
-          "lines": 428,
+          "lines": 435,
           "exports": [
             "DEFAULTS",
             "applyInto",
@@ -1666,7 +1704,7 @@
           "file": "manifest.mjs",
           "path": "truth/manifest.mjs",
           "dir": ".",
-          "lines": 161,
+          "lines": 163,
           "exports": [
             "MANIFEST_SCHEMA",
             "manifest",
@@ -1680,7 +1718,7 @@
           "file": "panel.mjs",
           "path": "truth/panel.mjs",
           "dir": ".",
-          "lines": 658,
+          "lines": 671,
           "exports": [
             "LEVEL",
             "PANEL_GROUPS",
@@ -1833,7 +1871,7 @@
           "file": "events.mjs",
           "path": "app/events.mjs",
           "dir": ".",
-          "lines": 98,
+          "lines": 101,
           "exports": [
             "createEventHub",
             "eventKeyOf"
@@ -1844,7 +1882,7 @@
           "file": "failure.mjs",
           "path": "app/failure.mjs",
           "dir": ".",
-          "lines": 169,
+          "lines": 192,
           "exports": [
             "FAILURES",
             "FAILURE_CODES",
@@ -1858,7 +1896,7 @@
           "file": "host.mjs",
           "path": "app/host.mjs",
           "dir": ".",
-          "lines": 224,
+          "lines": 233,
           "exports": [
             "DEFAULT_MODEL",
             "cleanReply",
@@ -1905,7 +1943,7 @@
           "file": "runtime.mjs",
           "path": "app/runtime.mjs",
           "dir": ".",
-          "lines": 1612,
+          "lines": 1615,
           "exports": [
             "RISK",
             "Runtime"
@@ -1947,7 +1985,7 @@
         "file": "client.panel.js",
         "path": "lib/client.panel.js",
         "dir": ".",
-        "lines": 3584,
+        "lines": 3601,
         "exports": [],
         "via": "regex"
       },
@@ -1970,12 +2008,12 @@
   "stats": {
     "parentsLanded": 12,
     "parentsPlanned": 0,
-    "files": 76,
-    "lines": 33889,
+    "files": 77,
+    "lines": 35273,
     "pages": 7,
     "routes": 14,
     "flatModules": 2,
-    "exports": 345
+    "exports": 355
   },
   "problems": []
 }

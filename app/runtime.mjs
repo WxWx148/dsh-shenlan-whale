@@ -360,7 +360,10 @@ export class Runtime {
         const rows = this.events.read({
           limit: 1000,
           maxScan: 5000,
-          filter: (row) => Boolean(row?.messageId),
+          // 排除掉线补回的记录：backfill 先 logEvent 再回调 turn，
+          // 若回填把这些 messageId 算「见过」，turn 的 claimMessage 会把
+          // 刚补回、正要回复的那条当重复丢弃（主人私聊因此装死）。
+          filter: (row) => Boolean(row?.messageId) && row?.backfilled !== true,
         }).rows || []
         for (const row of rows) this.seenMessageIds.add(String(row.messageId))
       } catch {}

@@ -117,9 +117,9 @@ step('设置面板里这一组叫「沙箱」', group?.label === '沙箱', `实�
 const codeItem = find('sandbox.codeMode')
 step('改代码档位在面板里可达', Boolean(codeItem), codeItem?.label || '找不到这一项')
 step('档位有中文档位名（不是把 off/read/write 直接摆给人看）', Object.keys(codeItem?.optionLabels || {}).length === 3, Object.values(codeItem?.optionLabels || {}).join(' / '))
-const sandboxText = readFileSync(path.join(PLUGIN_ROOT, 'lib', 'sandbox.mjs'), 'utf8')
+const sandboxText = readFileSync(path.join(PLUGIN_ROOT, 'ability', 'sandbox.mjs'), 'utf8')
 step('执行器拒绝文案里写的路径与面板一致', /设置 → 沙箱/.test(sandboxText))
-const sourceText = readFileSync(path.join(PLUGIN_ROOT, 'lib', 'coding.mjs'), 'utf8')
+const sourceText = readFileSync(path.join(PLUGIN_ROOT, 'ability', 'coding.mjs'), 'utf8')
 step('源码里不再出现旧名「跑代码」', !sourceText.includes('跑代码'))
 
 // 这一条必须查：profile 的依赖是 `file:E:/深蓝鲸`，pnpm 对 file: 是**复制**不是链接，

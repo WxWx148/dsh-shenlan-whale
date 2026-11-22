@@ -74,6 +74,22 @@
  */
 export const DUP_TEXT_MS = 8_000
 
+/**
+ * 长句的跨轮窗口：三十秒。
+ *
+ * 为什么长句要单独一套：内容比对原先只在**同一个 roundKey** 内做，
+ * 而两轮对话的 roundKey 天然不同 —— 于是同一段三十多字的话隔 17 秒发两遍，
+ * 一条都拦不住（线上 19:40:39 与 19:40:56 就是这样，用户看到的是刷屏）。
+ *
+ * 为什么敢跨轮：「主人没看清，让他重说一遍」用的几乎都是短句（「再说一遍」「刚才那句」），
+ * 而**十几个字一字不差地再来一遍**，机器特征远大于人味。
+ * 短句仍然按原来的同轮 + 8 秒口径，不扩大误伤面。
+ */
+export const DUP_LONG_TEXT_MS = 30_000
+
+/** 超过这个长度算「长句」，走跨轮去重 */
+const LONG_TEXT_CHARS = 10
+
 /** 消息去重窗口：五分钟。同一条消息五分钟内不该回两遍 */
 export const DUP_MSG_MS = 300_000
 
@@ -143,6 +159,8 @@ export class Dedupe {
     this.now = typeof options.now === 'function' ? options.now : () => Date.now()
     this.texts = new Map()
     this.replies = new Map()
+    // 长句的跨轮账本：key 只有「会话 + 内容」，不带 roundKey —— 目的就是跨轮也能命中。
+    this.longTexts = new Map()
     this.skipped = 0
   }
 
@@ -178,6 +196,14 @@ export class Dedupe {
     // 没有轮次标识 → 不做内容判定（跨轮次场景，一律放行）
     if (!roundKey) return { duplicate: false }
     const at = this.now()
+    // 长句先跨轮查一遍（原因见 DUP_LONG_TEXT_MS）：roundKey 不同的两轮，
+    // 下面那段按 prefix 的比对是查不到的，那正是重复发送漏网的地方。
+    if (body.length >= LONG_TEXT_CHARS) {
+      const lastLong = this.longTexts.get(`${conversation || ''}|${body}`)
+      if (lastLong !== undefined && at - lastLong < DUP_LONG_TEXT_MS) {
+        return { duplicate: true, reason: `同一句话 ${Math.round((at - lastLong) / 1000)} 秒前刚发过` }
+      }
+    }
     const prefix = `${conversation || ''}|${roundKey}|`
     // 同一轮里逐条比对：本轮说过的话，一条一条对。
     // 不按内容建索引 —— 那样「隔久了再说同一句」也会被误伤。
@@ -205,6 +231,17 @@ export class Dedupe {
   noteText(conversation, text, roundKey = '') {
     const body = normalize(text)
     if (body.length < MIN_DEDUPE_CHARS) return
+    // 长句无条件记进跨轮账本 —— 不要求 roundKey。
+    // 要求了就等于「只在同一轮内拦」，而重复发送恰恰发生在两轮之间。
+    if (body.length >= LONG_TEXT_CHARS) {
+      const lk = `${conversation || ''}|${body}`
+      this.longTexts.set(lk, this.now())
+      this.#prune(this.longTexts, this.now())
+      if (this.longTexts.size > MAX_ENTRIES) {
+        const oldest = this.longTexts.keys().next().value
+        if (oldest !== undefined) this.longTexts.delete(oldest)
+      }
+    }
     if (!roundKey) return
     const key = `${conversation || ''}|${roundKey}|${body}`
     this.texts.set(key, this.now())

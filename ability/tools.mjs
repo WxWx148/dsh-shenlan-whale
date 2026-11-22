@@ -159,6 +159,7 @@ const TOOL_LABELS = Object.freeze({
   thread_summary: '总结群聊',
   qzone_post: '发QQ空间说说',
   leave_group: '退出群聊',
+  delete_friend: '删除好友',
   send_sticker: '发表情',
   list_stickers: '表情列表',
   save_sticker: '收藏表情',
@@ -320,9 +321,13 @@ const TOOL_HINTS = Object.freeze({
   run_command: '{"bin":"node","args":["scripts/check-layers.mjs"]}',
   recall: '{"query":"上次说的那个"}',
   browser: '{"action":"open","url":"https://example.com"}',
-  image_read: '{"source":"quote"}',
+  // 不给默认 source：以前写死 "quote"，模型不传参时只找引用里的图，
+  // 而用户明明是把图单独发在同一条消息里 —— 于是直接回「引用的消息里没有图」，
+  // 连「同会话最近一张」的兜底都走不到。空对象让工具自己按 当前→引用→转发→最近 依次找。
+  image_read: '{}',
   qzone_post: '{"content":"今天想说的话"}',
   leave_group: '{"groupId":"123456","confirm":true}',
+  delete_friend: '{"userId":"123456","confirm":true}',
   send_sticker: '{"mood":"无语"}',
   withdraw_message: '{"next":true}',
   at_person: '{"qq":"10001","text":"在呢"}',
@@ -355,7 +360,7 @@ const HINT_ORDER = Object.freeze([
   'code_search', 'code_read', 'code_list',
   'remind', 'revise_persona', 'group_recap',
   'who_said', 'person_dossier', 'my_memory',
-  'image_read', 'qzone_post', 'leave_group', 'browser', 'recall', 'withdraw_message', 'read_forward_more', 'my_status',
+  'image_read', 'qzone_post', 'leave_group', 'delete_friend', 'browser', 'recall', 'withdraw_message', 'read_forward_more', 'my_status',
   'audit_self', 'my_patch_proposals',
 ])
 
@@ -388,7 +393,11 @@ const NEWS_SOURCES = Object.freeze({
 /** 写进长期记忆前必须挡住的：QQ 号、密钥、服务器路径、口令 */
 const SENSITIVE = /(\b\d{6,12}\b)|sk-[A-Za-z0-9]{10,}|\/root\/|token|password|密码|口令|api[_-]?key/i
 
-const MAX_IMAGE_BYTES = 2 * 1024 * 1024
+// 图片上限必须跟 turn 侧同一口径：turn 用 6MB（还读 config.images.maxBytes），
+// 这里以前写死 2MB —— 一张 3MB 的图，vision 阶段能描述进提示词，
+// 模型再调 image_read 却因「超过 2MB」报「这张图取不到」，同一张图两副面孔。
+// 现在从 config 读、默认对齐 6MB；上限按实际配置走，不再各写一套。
+const DEFAULT_IMAGE_BYTES = 6 * 1024 * 1024
 
 function brief(value, max = 120) {
   const text = String(value || '').replace(/\s+/g, ' ').trim()
@@ -516,20 +525,32 @@ export function createTools(input = {}) {
 
   /** 把一张聊天图片落成 Buffer：本地文件 → URL → 协议端 get_image */
   const imageBuffer = async (pic = {}) => {
+    // 与 turn 侧同口径：读 config.images.maxBytes，默认 6MB。
+    const imageLimit = Math.max(256 * 1024, Number(runtime?.config?.images?.maxBytes) || DEFAULT_IMAGE_BYTES)
     // 收消息时已经把本体存下来了（lib/media.mjs），这里优先用本地那份：
     // 既省一次下载，也不怕 CDN 链接过期 —— 收藏失败的根因就在过期链接上。
     if (pic && pic.persist) {
       const saved = await Promise.resolve(pic.persist).catch(() => null)
       if (saved?.path) {
         try {
-          if (existsSync(saved.path) && statSync(saved.path).size <= MAX_IMAGE_BYTES) return readFileSync(saved.path)
+          if (existsSync(saved.path) && statSync(saved.path).size <= imageLimit) return readFileSync(saved.path)
         } catch {}
       }
+    }
+    // 历史图从 events.jsonl 读回来时，persist 是不可枚举的 Promise、不会落盘，
+    // 只剩 attachImages 当时写回的 localPath。以前这里没读它，于是隔一阵的图
+    // 全退到 pic.url（CDN 几小时就过期）→ 下载失败 →「这张图取不到」。
+    // file 是 QQ 的原始文件名、不是本地路径，不能替代 localPath。
+    const localPath = String(pic?.localPath || '')
+    if (localPath) {
+      try {
+        if (existsSync(localPath) && statSync(localPath).size <= imageLimit) return readFileSync(localPath)
+      } catch {}
     }
     const raw = String(pic.file || '')
     const local = raw.replace(/^file:\/\//, '')
     try {
-      if (local && existsSync(local) && statSync(local).size <= MAX_IMAGE_BYTES) return readFileSync(local)
+      if (local && existsSync(local) && statSync(local).size <= imageLimit) return readFileSync(local)
     } catch {}
     const download = async (url) => {
       if (!/^https?:/i.test(String(url || ''))) return null
@@ -541,7 +562,7 @@ export function createTools(input = {}) {
         const type = String(res.headers.get('content-type') || '')
         if (!res.ok || (type && !type.startsWith('image/'))) return null
         const buffer = Buffer.from(await res.arrayBuffer())
-        return buffer.length && buffer.length <= MAX_IMAGE_BYTES ? buffer : null
+        return buffer.length && buffer.length <= imageLimit ? buffer : null
       } catch {
         return null
       }
@@ -552,7 +573,7 @@ export function createTools(input = {}) {
       const got = await channel.getImage(raw || pic.url || '')
       if (got.base64) {
         const data = Buffer.from(got.base64, 'base64')
-        return data.length <= MAX_IMAGE_BYTES ? data : null
+        return data.length <= imageLimit ? data : null
       }
       if (got.url) {
         buffer = await download(got.url)
@@ -560,7 +581,7 @@ export function createTools(input = {}) {
       }
       if (got.file && existsSync(got.file)) {
         try {
-          if (statSync(got.file).size <= MAX_IMAGE_BYTES) return readFileSync(got.file)
+          if (statSync(got.file).size <= imageLimit) return readFileSync(got.file)
         } catch {}
       }
     }
@@ -686,15 +707,22 @@ export function createTools(input = {}) {
       // 图片和「看看这图里的字」经常是两条消息：当前这条只有文字。
       // source 用来消歧：current=当前消息，quote=引用，forward=转发，recent=同会话最近一张。
       const source = String(args.source || args.from || '').trim()
-      const currentPic = ctx.event?.payload?.images?.[0] || null
-      const quotePic = ctx.quote?.images?.[0] || null
-      let forwardPic = null
+      // 一次发多张图时，index 指定看第几张（从 1 起）。以前三个来源全写死 [0]，
+      // 提示词却说「有多张图用 source 指明」—— source 只分来源、不分第几张，
+      // 于是「第三张是什么」永远拿到第一张。默认 1，兼容原有调用。
+      const index = Math.max(1, Number(args.index ?? args.n) || 1)
+      const at = (list) => Array.isArray(list) ? (list[index - 1] || null) : null
+      const currentPic = at(ctx.event?.payload?.images)
+      const quotePic = at(ctx.quote?.images)
+      const forwardPics = []
       if (Array.isArray(ctx.forwardAll)) {
         for (const row of ctx.forwardAll) {
-          const one = Array.isArray(row?.imageItems) ? row.imageItems[0] : null
-          if (one?.file || one?.url) { forwardPic = one; break }
+          for (const one of (Array.isArray(row?.imageItems) ? row.imageItems : [])) {
+            if (one?.file || one?.url) forwardPics.push(one)
+          }
         }
       }
+      const forwardPic = at(forwardPics)
       let pic = null
       // 模型常把「引用图」误写成 source:current；当前消息没图而引用有，
       // 用引用兜底，别让它对着一张确实存在的图回「当前消息是空的」。
@@ -1118,6 +1146,48 @@ export function createTools(input = {}) {
     }
   })
 
+  add('delete_friend', async (args = {}, ctx = {}) => {
+    const missing = needChannel()
+    if (missing) return missing
+    if (typeof channel.deleteFriend !== 'function') return { ok: false, error: '协议端没接 delete_friend，删不了好友' }
+    const owner = String(runtime?.config?.identity?.ownerId || '')
+    if (!owner || String(ctx.event?.from || '') !== owner) {
+      return { ok: false, error: '只有主人能让我删好友' }
+    }
+    const userId = String(args.userId ?? args.user_id ?? args.qq ?? args.id ?? '').replace(/\D/g, '')
+    if (!userId) return { ok: false, error: '要删哪个好友？给 userId（QQ 号）' }
+    if (args.confirm !== true) {
+      return { ok: false, error: '删好友要先确认：主人明确说删哪个 QQ 后，再传 {"userId":"...","confirm":true}' }
+    }
+    try {
+      await channel.deleteFriend(userId)
+      return { ok: true, text: '已删除好友 ' + userId }
+    } catch (error) {
+      return { ok: false, error: '删除好友失败：' + brief(error?.message || error, 100) }
+    }
+  })
+
+  // 好友申请 / 入群申请合成一个入口：对主人来说都是「有人要进来，点不点头」，
+  // 不用先分清是好友还是群。flag 始终留在宿主那一层，这里只按编号 / QQ 号 / 群号定位。
+  add('approve_request', async (args = {}, ctx = {}) => {
+    const missing = needChannel()
+    if (missing) return missing
+    const owner = String(runtime?.config?.identity?.ownerId || '')
+    if (!owner || String(ctx.event?.from || '') !== owner) {
+      return { ok: false, error: '只有主人能批好友/入群申请' }
+    }
+    if (typeof runtime?.approveRequest !== 'function') {
+      return { ok: false, code: 'not_wired', error: '审批还没接上（宿主没把待批列表挂到 runtime）' }
+    }
+    const approve = !(args.approve === false || args.reject === true || String(args.action || '') === 'reject')
+    const kind = String(args.kind || '').trim().toLowerCase()
+    const ref = String(args.ref ?? args.id ?? args.n ?? '').trim()
+    if (kind && kind !== 'friend' && kind !== 'group') {
+      return { ok: false, error: 'kind 只能是 friend 或 group' }
+    }
+    return runtime.approveRequest({ kind, ref, approve })
+  })
+
   add('qzone_post', async (args = {}) => {
     const missing = needChannel()
     if (missing) return missing
@@ -1445,6 +1515,9 @@ export function createTools(input = {}) {
     const uin = String(args.user_id ?? args.qq ?? args.uin ?? '').replace(/\D/g, '')
     const note = String(args.note ?? args.text ?? '').trim().slice(0, 160)
     if (!uin || !note) return { ok: false, error: '要给我 QQ 号和要记的事' }
+    // 与同组 remember_fact / remember_self 同口径：记忆没接上时给明确错误，
+    // 别让空访问被外层 call() 吞成模糊的 tool_failed。
+    if (!runtime?.memory) return { ok: false, error: '记忆没接上' }
     const result = runtime.memory.rememberPerson(uin, { note, name: String(args.name || ''), impression: String(args.impression || '') })
     return result.ok ? { ok: true, text: `记住了关于 ${uin} 的事：${note}` } : { ok: false, error: result.error }
   })
@@ -1821,8 +1894,8 @@ export function createTools(input = {}) {
       '发条说说 [正文] —— 用自己的口吻发一条 QQ 空间说说',
       '在 123456 群说一句 xxx —— 代发一句',
       '退出群聊 123456 —— 退群（会先确认，私聊/群聊都行）',
-      '同意加群 01 / 拒绝加群 01 —— 处理入群邀请或加群申请',
-      '答应或拒绝加群邀请 —— 还没接',
+      '同意 01 / 拒绝 01 —— 批好友或入群申请（也可带 QQ 号 / 群号；不写就取最近一条）',
+      '删除好友 123456 —— 删除指定好友（会先确认）',
       '活动一下 / 去探险 / 读点书 / 想想事 —— 立刻做一轮',
       '提醒列表 / 取消提醒 —— 管理提醒',
       '简报 —— 今天的简报',

@@ -19,7 +19,7 @@
  *   · 不认识的阶段就说「不知道」，不猜成「在线」。
  */
 
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { homedir, tmpdir } from 'node:os'
 import { execFile, spawn } from 'node:child_process'
@@ -204,6 +204,131 @@ export function qrPathOf(installDir) {
   return path.join(installDir, 'napcat', 'cache', 'qrcode.png')
 }
 
+/** 某个 QQ 号的 OneBot 配置路径：NapCat 是按号分开存的，换号就是另一份文件 */
+export function onebotConfigPath(install, uin) {
+  const id = digits(uin)
+  if (!install || !id) return ''
+  return path.join(install, 'napcat', 'config', 'onebot11_' + id + '.json')
+}
+
+/** 我们自己那条服务端的名字：认名字比认端口稳，用户改过端口也能认回来 */
+const ONEBOT_SERVER_NAME = 'dsh-qq-fish'
+
+/** 找不到任何模板时的兜底结构，字段与 NapCat 4.x 生成的一致 */
+const ONEBOT_TEMPLATE = Object.freeze({
+  network: {
+    httpServers: [],
+    httpSseServers: [],
+    httpClients: [],
+    websocketServers: [],
+    websocketClients: [],
+    plugins: [],
+  },
+  musicSignUrl: '',
+  enableLocalFile2Url: false,
+  parseMultMsg: false,
+  imageDownloadProxy: '',
+  timeout: { baseTimeout: 10000, uploadSpeedKBps: 256, downloadSpeedKBps: 256, maxTimeout: 1800000 },
+})
+
+/**
+ * 保证「当前机器人号」那份 OneBot 配置里有我们要的 WebSocket 服务端。
+ *
+ * 为什么非要有这一步：NapCat 的 OneBot 网络配置是**按 QQ 号分开存**的
+ * （`napcat/config/onebot11_<QQ>.json`）。换了号之后，新号那份是空的 ——
+ * 登录照样成功，但 ws 端口没人监听，插件就永远停在「登录成功，等通道连上」。
+ * 面板能诊断出这句话，却要用户自己进 NapCat WebUI 再配一遍；
+ * 而用户的预期很简单：**换号只改设置里的 QQ 号，剩下的跟着配置走。**
+ *
+ * 所以这里直接按 config 里的 selfId / wsUrl / token 去把那份文件补好：
+ *   · 文件不存在 → 拿安装目录里的模板抄一份，再塞我们的服务端；
+ *   · 有文件但服务端为空 → 追加；
+ *   · 服务端在但端口/令牌/开关不对 → 就地改回来。
+ * 内容没变就不写盘（返回 changed=false），避免每次探活都动一次文件。
+ *
+ * @returns {{ok:boolean, changed:boolean, path:string, uin:string, port:number, reason:string}}
+ */
+export function ensureOneBotServer(input = {}) {
+  const install = text(input.install)
+  const uin = digits(input.uin)
+  const token = text(input.token)
+  const socket = endpointOf(text(input.wsUrl || 'ws://127.0.0.1:3001')) || { host: '127.0.0.1', port: 3001 }
+  const port = Number(socket.port) || 3001
+  const file = onebotConfigPath(install, uin)
+  const base = { ok: false, changed: false, path: file, uin, port, reason: '' }
+  if (!file) return { ...base, reason: 'no-uin-or-install' }
+
+  let config = null
+  try {
+    config = JSON.parse(readFileSync(file, 'utf8'))
+  } catch {}
+  let created = false
+  if (!config || typeof config !== 'object') {
+    // 还没这个号的文件：拿安装目录自带的模板当底稿。
+    // 半成品配置比没有配置更难查，所以宁可抄一份完整的再改。
+    try {
+      config = JSON.parse(readFileSync(path.join(install, 'config', 'onebot11.json'), 'utf8'))
+    } catch {
+      config = JSON.parse(JSON.stringify(ONEBOT_TEMPLATE))
+    }
+    created = true
+  }
+  config.network = config.network && typeof config.network === 'object' ? config.network : {}
+  const list = Array.isArray(config.network.websocketServers) ? config.network.websocketServers : []
+  const wanted = {
+    name: ONEBOT_SERVER_NAME,
+    enable: true,
+    host: socket.host || '127.0.0.1',
+    port,
+    messagePostFormat: 'array',
+    reportSelfMessage: true,
+    token,
+    enableForcePushEvent: true,
+    debug: false,
+    heartInterval: 30000,
+  }
+
+  const samePort = list.find((one) => Number(one?.port) === port)
+  const byName = list.find((one) => text(one?.name) === ONEBOT_SERVER_NAME)
+  const target = samePort || byName
+  let changed = created
+  if (!target) {
+    list.push(wanted)
+    changed = true
+  } else {
+    for (const [key, value] of Object.entries(wanted)) {
+      // name 不覆盖用户自己起的名字；其余按配置对齐
+      if (key === 'name' && text(target.name)) continue
+      if (target[key] !== value) {
+        target[key] = value
+        changed = true
+      }
+    }
+  }
+  config.network.websocketServers = list
+
+  if (changed) {
+    try {
+      mkdirSync(path.dirname(file), { recursive: true })
+      // 已经有文件但内容坏了：先留一份，别把用户之前配的东西直接抹掉
+      if (!created && existsSync(file)) {
+        try { copyFileSync(file, file + '.bak-' + Date.now()) } catch {}
+      }
+      writeFileSync(file, JSON.stringify(config, null, 2) + '\n', 'utf8')
+    } catch (error) {
+      return { ...base, changed: false, reason: 'write-failed:' + text(error?.message || error) }
+    }
+  }
+  return {
+    ok: true,
+    changed,
+    path: file,
+    uin,
+    port,
+    reason: created ? 'created' : changed ? 'repaired' : 'ok',
+  }
+}
+
 /**
  * 纯函数：把配置翻译成「这次该怎么启动」。
  * 不碰磁盘、不启动进程 —— 测试可以直接断言参数与环境变量。
@@ -341,7 +466,7 @@ export function describeLogin(input = {}) {
     if (socket.ok === true) {
       hint = '端口在听，但握手没通过：多半两边令牌不一致（config.json 的 channel.token 与 NapCat 服务端里的 token 要一字不差）。改完保存立即生效。'
     } else if (text(socket.code) === 'ECONNREFUSED' || /refused|拒绝/i.test(text(socket.error))) {
-      hint = '登录成了，但 ' + where + ' 上没有程序在听 —— NapCat 没开 WebSocket 服务端。OneBot 网络配置是按 QQ 号分开存的，换过账号就要在新账号里加一个服务端（端口 ' + text(socket.port || '') + '，令牌与这里一致），保存后立刻能连。'
+      hint = '登录成了，但 ' + where + ' 上没有程序在听 —— NapCat 没开 WebSocket 服务端。OneBot 网络配置按 QQ 号分开存，换号后那份是空的；插件会按当前机器人号自动补上（端口 ' + text(socket.port || '') + '，令牌与这里一致），补完点「再试一次」重启协议端就生效。'
     } else {
       hint = '登录成了，但 ' + where + ' 连不上（' + (text(socket.code) || text(socket.error) || '原因不明') + '）。先确认地址与端口，以及协议端确实监听在本机。'
     }
@@ -447,8 +572,32 @@ export class NapCatLogin {
     return found
   }
 
-  plan(overrides = {}) {
-    const login = this.channelConfig.login || {}
+  /**
+   * 让 NapCat 里「当前这个号」的 OneBot 配置跟插件配置对齐。
+   *
+   * 换号只改设置：selfId 改了之后，新号那份 onebot11_<QQ>.json 里没有 WS 服务端，
+   * 3001 就没人监听。这里按 config 的 wsUrl / token 补上，返回 changed 告诉调用方
+   * 「配置刚动过，正在跑的进程用的还是旧的，要重启一次才生效」。
+   */
+  repairOneBotConfig() {
+    const cfg = this.channelConfig
+    const plan = this.plan()
+    const out = ensureOneBotServer({
+      install: plan.install,
+      uin: plan.uin || cfg.selfId,
+      wsUrl: cfg.wsUrl,
+      token: cfg.token,
+    })
+    if (out.changed) {
+      const what = out.reason === 'created' ? '建好' : '补好'
+      this.log('[napcat] 已为 QQ ' + out.uin + ' ' + what + ' OneBot 服务端｜端口 ' + out.port)
+    } else if (!out.ok && out.reason !== 'no-uin-or-install') {
+      this.log('[napcat] OneBot 配置检查未通过：' + out.reason)
+    }
+    return out
+  }
+
+  plan(overrides = {}) {    const login = this.channelConfig.login || {}
     const install = this.install()
     const launcherPath = text(this.channelConfig.napcatBat)
     const plan = planLogin({
@@ -798,6 +947,9 @@ export class NapCatLogin {
     if (this.platform !== 'win32') return { ok: false, error: 'NapCat 启动只支持 Windows' }
     if (this.starting) return { ok: false, error: '正在启动，别连点' }
     const plan = this.plan(options.mode ? { mode: options.mode } : {})
+    // 先把「这个号」的 OneBot 服务端补好再拉进程：进程起来后才补，
+    // 3001 不会自己开，用户看到的就是「登录成功，等通道连上」停一辈子。
+    this.repairOneBotConfig()
     // WebUI 里可能残留上一个机器人的 autoLoginAccount；NapCat 会优先按它
     // 做快速登录，结果就是“启动成功、登录的却不是当前 selfId”。
     // 启动前把它对齐到当前机器人号，避免二维码/票据登录到错号。
@@ -875,9 +1027,24 @@ export class NapCatLogin {
     if (options.reason === 'boot' && cfg.autoStartNapcat !== true) {
       return { ok: false, skipped: 'autostart-off', message: '开机自启关着；需要时点「启动协议端」' }
     }
+    // 换号之后这里才是关键一步：把新号的 OneBot 服务端补上。
+    // 补完如果进程已经在跑（用的是旧配置），下面会重启一次让它读到新文件。
+    const repaired = this.repairOneBotConfig()
     await this.poll()
     const snapshot = this.snapshot()
     if (snapshot.online) return { ok: true, online: true, snapshot }
+    if (repaired.changed && snapshot.reachable && this.now() - this.lastStartAt >= START_COOLDOWN_MS) {
+      const restarted = await this.restart({ force: true })
+      return {
+        ok: restarted.ok !== false,
+        restarted: true,
+        reason: 'onebot-config-repaired',
+        message: restarted.ok === false
+          ? restarted.error
+          : '已按当前 QQ 号补好 OneBot 服务端，正在重启协议端让它生效',
+        snapshot: this.snapshot(),
+      }
+    }
     if (snapshot.reachable) return { ok: true, running: true, snapshot }
     if (this.now() - this.lastStartAt < START_COOLDOWN_MS) {
       return { ok: true, skipped: 'recent', snapshot }
@@ -888,6 +1055,10 @@ export class NapCatLogin {
     const started = this.start()
     return {
       ...started,
+      // retry() 靠 ensured.started 决定要不要等 WebUI 起来。
+      // 早先这里只展开 start() 的 {ok,mode,uin,...}，没有 started 键，
+      // 于是冷启动真的拉起进程时也不等，首次「再试一次」必然报「还没准备好」。
+      started: started.ok === true,
       message: started.ok ? '已启动 NapCat，正在等它起来' : started.error,
       snapshot: this.snapshot(),
     }

@@ -192,7 +192,7 @@ export function gaps(mine, theirs) {
   }
   // 语气词太多
   if (mine.particleShare - theirs.particleShare >= 0.12) {
-    out.push({ kind: 'too_particle', gap: Math.round((mine.particleShare - theirs.particleShare) * 100), want: theirs.particleShare, now: theirs.particleShare })
+    out.push({ kind: 'too_particle', gap: Math.round((mine.particleShare - theirs.particleShare) * 100), want: theirs.particleShare, now: mine.particleShare })
   }
   // 从不扣问号：别人常扣、自己不扣 —— 这是最该学的一条
   const theirsQuestion = theirs.onlyQuestion + theirs.shortQuestion

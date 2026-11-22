@@ -103,6 +103,10 @@ export const CATALOG = Object.freeze([
   { id: 'know.impressions', name: '对群的印象', what: '每个群是干什么的、常聊什么', group: 'know', needs: ['memory'], tools: ['group_impressions'], risk: 'low' },
   { id: 'know.schedule', name: '看排期', what: '现在几点、下次活动、今天还剩多少额度', group: 'know', needs: [], tools: ['my_schedule', 'time'], risk: 'low' },
   { id: 'know.help', name: '说清自己会什么', what: '被问「你会什么」能如实列出来', group: 'know', needs: [], tools: ['my_capabilities', 'owner_commands'], risk: 'low' },
+  // 身份认知：不是角色扮演专用，而是每次开口前先分清“我是谁、在什么场景、
+  // 此刻实际知道什么”。它靠读自己的设定确认身份 —— tools 必须是真实工具名，
+  // 空数组会让进化权重对不上人，填自身 id 又会被 missingImpl 过滤成「已接上」。
+  { id: 'know.identity', name: '身份认知', what: '先分清我是谁、在什么场景、此刻知道什么，再回应', group: 'know', needs: [], tools: ['read_persona'], risk: 'low' },
   // 自查复盘不依赖记忆开关：主人让「查代码给结论」时，哪怕长期记忆关着也该能办。
   { id: 'know.selfcheck', name: '自查复盘', what: '主人让查问题就翻记录、给结论、记下待处理的事', group: 'know', needs: [], tools: ['audit_self', 'my_patch_proposals', 'propose_patch', 'close_patch'], risk: 'low' },
   // 灵魂文件：读自己的设定、改自己的设定、翻版本、退回版本。
@@ -121,7 +125,12 @@ export const CATALOG = Object.freeze([
   { id: 'do.self', name: '改自己', what: '调自己的说话习惯（不动人格）', group: 'do', needs: [], tools: ['self_tune'], risk: 'medium' },
   { id: 'do.notebook', name: '写本子', what: '想写什么就写，按天存在本地', group: 'do', needs: [], tools: ['write_notebook', 'read_notebook'], risk: 'low' },
   { id: 'do.qzone', name: '发空间说说', what: '用自己的口吻发一条 QQ 空间说说', group: 'do', needs: ['channel'], tools: ['qzone_post'], risk: 'medium' },
-  { id: 'do.leave_group', name: '退群', what: '按主人的指令退出指定群聊', group: 'do', needs: ['channel'], tools: ['leave_group'], risk: 'medium' },
+  // 退群 / 删好友合成一张卡：对主人来说都是「把某个对象从我的关系里去掉」，
+  // 不必记两个入口。底层仍是两个独立工具，权限与确认各自把关。
+  { id: 'do.member', name: '退群/删好友', what: '按主人的指令退出指定群聊，或删除指定 QQ 好友', group: 'do', needs: ['channel'], tools: ['leave_group', 'delete_friend'], risk: 'medium' },
+  // 好友申请 / 入群申请合成一张卡：都是「有人要进来，主人点不点头」。
+  // 一条「同意 <号码>」就能批；flag 不交给模型，工具只按编号 / 号码定位。
+  { id: 'do.approve', name: '批好友/群申请', what: '有人申请加好友或进群时，主人回「同意」就批，回「拒绝」就拒', group: 'do', needs: ['channel'], tools: ['approve_request'], risk: 'medium' },
 
   // ── 上网 ──────────────────────────────────────────────────────
   { id: 'net.search', name: '上网搜一下', what: '不知道的事去查，回来只说结论', group: 'net', needs: ['net'], tools: ['web_search'], risk: 'medium' },
@@ -149,6 +158,48 @@ export const CATALOG = Object.freeze([
 
 /** 出厂清单按 id 索引，供 O(1) 查 */
 const BY_ID = new Map(CATALOG.map((skill) => [skill.id, skill]))
+
+/**
+ * 合并后的技能沿用它原来几个 id 的开关与统计。
+ * 只影响读取：旧数据（用户关过的开关、用过的次数）不能因为换了个 id 就清零；
+ * 新产生的记录统一写在合并后的 id 上。
+ */
+const ID_ALIASES = Object.freeze({
+  'do.member': ['do.leave_group', 'do.delete_friend'],
+})
+
+/** 开关：任一旧 id 是 off，合并后的卡也按 off 算 —— 别把主人关过的东西偷偷打开 */
+function pickedState(states, id) {
+  const direct = states?.[id]
+  if (direct) return direct
+  for (const old of ID_ALIASES[id] || []) {
+    const one = states?.[old]
+    if (one === STATE.OFF) return STATE.OFF
+    if (one) return one
+  }
+  return undefined
+}
+
+/** 统计：把旧 id 的次数合起来，别让「用过 1 次」变成「还没用过」 */
+function mergedRecord(stats, id) {
+  const aliases = ID_ALIASES[id]
+  const keys = aliases ? [id, ...aliases] : [id]
+  const rows = keys.map((key) => stats?.[key]).filter(Boolean)
+  if (!rows.length) return null
+  if (rows.length === 1) return rows[0]
+  const out = { uses: 0, ok: 0, fail: 0, firstAt: 0, lastAt: 0, firstOkAt: 0 }
+  for (const row of rows) {
+    out.uses += Number(row.uses) || 0
+    out.ok += Number(row.ok) || 0
+    out.fail += Number(row.fail) || 0
+    const firstAt = Number(row.firstAt) || 0
+    if (firstAt && (!out.firstAt || firstAt < out.firstAt)) out.firstAt = firstAt
+    out.lastAt = Math.max(out.lastAt, Number(row.lastAt) || 0)
+    const okAt = Number(row.firstOkAt) || 0
+    if (okAt && (!out.firstOkAt || okAt < out.firstOkAt)) out.firstOkAt = okAt
+  }
+  return out
+}
 
 /** 上限：不能无限长。教得太多，面板又回到「看不完」的老路 */
 export const LIMITS = Object.freeze({
@@ -309,7 +360,7 @@ export function stateOf(skill, { config = {}, states = {}, impl = IMPLEMENTED } 
   const noImpl = missingImpl(skill, impl)
   const wired = noImpl.length === 0
 
-  const picked = states[skill.id]
+  const picked = pickedState(states, skill.id)
   if (picked === STATE.OFF) return { state: STATE.OFF, why: '你关掉了', wired }
 
   // 名字已经坏成问号：这条技能实际上不可用，也不可能被叫对。
@@ -691,7 +742,7 @@ export class SkillBook {
   learnedSince(at) {
     const since = Number(at) || 0
     return this.list().filter((skill) => {
-      const row = this.stats[skill.id]
+      const row = mergedRecord(this.stats, skill.id)
       return row?.firstOkAt && row.firstOkAt >= since
     })
   }
@@ -713,7 +764,7 @@ export class SkillBook {
     if (!snapshot || snapshot.rev !== this.#rev || snapshot.config !== config || snapshot.implSize !== implSize) {
       const items = this.list().map((skill) => {
         const state = stateOf(skill, { config, states: this.states, impl })
-        const record = this.stats[skill.id] || null
+        const record = mergedRecord(this.stats, skill.id)
         const mastery = masteryOf(record)
         return {
           id: skill.id,
@@ -769,9 +820,11 @@ export class SkillBook {
     // 「最近一周学会的」跟时间走，不跟清单走：从缓存的项目里现算，
     // 免得一份缓存把「七天内」冻在第一次打开面板的那一刻。
     const weekAgo = Number(at) - 7 * 24 * 3600 * 1000
+    // 与上面的 mastery/uses 同口径：合并卡（do.member 等）的首次成功可能记在旧 id 上，
+    // 直接读 this.stats[item.id] 会让「一周内学会」在升级后凭空消失。
     const learned = items
-      .filter((item) => Number(this.stats[item.id]?.firstOkAt) >= weekAgo)
-      .sort((a, b) => Number(this.stats[b.id]?.firstOkAt) - Number(this.stats[a.id]?.firstOkAt))
+      .filter((item) => Number(mergedRecord(this.stats, item.id)?.firstOkAt) >= weekAgo)
+      .sort((a, b) => Number(mergedRecord(this.stats, b.id)?.firstOkAt) - Number(mergedRecord(this.stats, a.id)?.firstOkAt))
 
     return {
       groups,

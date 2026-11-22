@@ -63,6 +63,12 @@ await check('主人在群里说闭嘴/恢复说话：不 @ 也要进控制分支
   const mute = route(make({ scope: SCOPE.GROUP, groupId: '900', from: OWNER, text: '闭嘴' }))
   assert.equal(mute.behavior, BEHAVIOR.REPLY)
   assert.equal(mute.trigger, 'owner_group_control')
+  const longMute = route(make({ scope: SCOPE.GROUP, groupId: '900', from: OWNER, text: '今天这群里闭嘴' }))
+  assert.equal(longMute.behavior, BEHAVIOR.REPLY)
+  assert.equal(longMute.trigger, 'owner_group_control')
+  const namedMute = route(make({ scope: SCOPE.GROUP, groupId: '900', from: OWNER, text: '深蓝闭嘴' }))
+  assert.equal(namedMute.behavior, BEHAVIOR.REPLY)
+  assert.equal(namedMute.trigger, 'owner_group_control')
   const back = route(make({ scope: SCOPE.GROUP, groupId: '900', from: OWNER, text: '恢复说话' }))
   assert.equal(back.trigger, 'owner_group_control')
   const leave = route(make({ scope: SCOPE.GROUP, groupId: '900', from: OWNER, text: '退出群聊 300000002' }))
@@ -77,6 +83,25 @@ await check('群里没点到 → 不行为，但原因说得清（不是「忽�
   assert.equal(result.behavior, null)
   assert.equal(result.trigger, 'group_not_addressed')
   assert.match(result.reason, /按设计不接/)
+})
+
+await check('主人在群里说话：没 @ 也不抢着接（呼叫才接）', () => {
+  // 反过来的一条：曾经为了让主人不被概率吞掉，做成「主人说一句就回」，
+  // 结果是它在群里对每句话都插一嘴 —— 过度敏感。主人没被点到时，按群规则走；
+  // 他被点到时由 at_me / 名字 / 接话窗口负责，概率不会再吞他。
+  const said = route(make({ scope: SCOPE.GROUP, groupId: '900', from: OWNER, text: '傻逼你学会引用消息我很欣慰' }))
+  assert.equal(said.behavior, null, '主人没被点到时不硬接')
+  assert.equal(said.trigger, 'group_not_addressed')
+  // 主人 @ 了别人更不抢
+  const toOther = route(make({
+    scope: SCOPE.GROUP,
+    groupId: '900',
+    from: OWNER,
+    text: '老王你去看下',
+    payload: { atOthers: ['999'] },
+  }))
+  assert.equal(toOther.behavior, null)
+  assert.equal(toOther.trigger, 'addressed_to_other')
 })
 
 await check('主人发指令 → 执行；陌生人发同样的字 → 不执行', () => {

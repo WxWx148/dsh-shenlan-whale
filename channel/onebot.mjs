@@ -151,6 +151,37 @@ function historyItem(item, { scope, id, selfId } = {}) {
  * 返回 null 表示「这条不该进流程」（自己发的、不认识的类型），调用方直接丢。
  * 注意自己发的话必须丢：不丢的话，他/她会把自己的话当成别人说的，然后自己回自己。
  */
+/**
+ * 一条 request 到底是「加好友」还是「进群」，以及是不是「被拉进群」。
+ *
+ * 为什么不直接看 `sub_type`：
+ *   request_type=friend → sub_type 是空的
+ *   request_type=group  → sub_type=add（有人申请进群）或 invite（有人拉我进群）
+ * 只看 sub_type 里有没有 "group" 这三个字母，会把 invite 判成好友 ——
+ * 线上就这么把「老大拉我进群」说成了「有人申请加好友（QQ 200000001）」，
+ * 主人回「同意加好友」时拿的是群请求的 flag，两边都批不动。
+ *
+ * @returns {{scope:'friend'|'group', invite:boolean, groupId:string, userId:string, flag:string, comment:string, subType:string}}
+ */
+export function requestKind(request = {}) {
+  const requestType = String(request.requestType || request.request_type || '')
+  const subType = String(request.subType || request.sub_type || '')
+  const groupId = String(request.groupId ?? request.group_id ?? '')
+  const isGroup = requestType === 'group'
+    || groupId !== ''
+    || /^(add|invite)$/.test(subType)
+    || /^group/.test(subType)
+  return {
+    scope: isGroup ? 'group' : 'friend',
+    invite: isGroup && subType === 'invite',
+    groupId,
+    userId: String(request.userId ?? request.user_id ?? ''),
+    flag: String(request.flag || ''),
+    comment: String(request.comment || ''),
+    subType: isGroup ? (subType || 'add') : subType,
+  }
+}
+
 export function toRaw(ev, options = {}) {
   if (!ev || typeof ev !== 'object') return null
   const selfId = String(options.selfId || '')
@@ -204,10 +235,23 @@ export function toRaw(ev, options = {}) {
   }
 
   if (postType === 'request') {
-    // flag 是回执要用回的凭据；没有它这条请求既不能同意也不能拒绝，等于废数据
-    if (!ev.flag) return null
+    // flag 是回执要用回的凭据。没有 flag 的请求批不了，但也不能整条丢掉 ——
+    // 丢了就是「拉你进群，它一口咬定没收到」，主人只能自己去 QQ 里翻。
+    // 留着（flag 为空），让上层至少能说一句「协议端没给凭据，去 QQ 手动点」。
+    // 真的一条身份信息都没有的，才是脏包。
+    if (!ev.flag && ev.user_id === undefined && ev.group_id === undefined) return null
     const subType = String(ev.sub_type || '')
-    const isGroup = subType.startsWith('group') || ev.group_id !== undefined
+    const requestType = String(ev.request_type || '')
+    // 判「是好友还是群」不能只看 sub_type：
+    //   好友申请  sub_type = ''        （没有值）
+    //   申请进群  sub_type = 'add'
+    //   被拉进群  sub_type = 'invite'  ← 这里以前被判成了好友
+    // 于是「拉它进群」被当成「有人加它好友」，提示里写「同意加好友 <QQ>」，
+    // 主人照着回，批的是 group 的 flag，两边都批不动。
+    const isGroup = requestType === 'group'
+      || /^(add|invite)$/.test(subType)
+      || /^group/.test(subType)
+      || ev.group_id !== undefined
     return {
       source: SOURCE.CHANNEL,
       kind: KIND.NOTICE,
@@ -219,6 +263,8 @@ export function toRaw(ev, options = {}) {
         // 一条 request 就是一个「等着人点头」的请求：flag 是回执时要带回去的凭据
         request: {
           flag: String(ev.flag ?? ''),
+          // requestType 才是协议给出的权威分类，subType 只用来区分 add/invite
+          requestType,
           subType,
           groupId: ev.group_id === undefined ? null : ev.group_id,
           userId: String(ev.user_id ?? ''),
@@ -1158,6 +1204,23 @@ export class OneBotChannel {
     } catch {
       return []
     }
+  }
+
+  /** 删除好友；OneBot 标准动作，user_id 传数字 */
+  async deleteFriend(userId) {
+    const id = String(userId || '').replace(/\D/g, '')
+    if (!id) throw new Error('没有好友 QQ 号')
+    return this.sendRaw('delete_friend', { user_id: Number(id) || id }, 10000)
+  }
+
+  /** 同意/拒绝加好友申请；flag 是 OneBot request 事件里的凭据 */
+  async setFriendRequest(flag, approve = true) {
+    const token = String(flag || '').trim()
+    if (!token) throw new Error('没有好友申请凭据 flag')
+    return this.sendRaw('set_friend_add_request', {
+      flag: token,
+      approve: approve === true,
+    }, 10000)
   }
 
   /** 同意/拒绝加群邀请或入群申请；flag 是 OneBot request 事件里的凭据 */

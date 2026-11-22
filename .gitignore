@@ -14,6 +14,9 @@ dist/
 *.tgz
 _archive/
 .five-shot/
+.tmp-recover/
+.tmp-*/
+*.jsonl
 
 # 系统与编辑器
 .DS_Store
@@ -21,8 +24,3 @@ Thumbs.db
 .vscode/
 .idea/
 *.log
-
-# 本地临时恢复目录（可能含会话日志）
-.tmp-recover/
-.tmp-*/
-

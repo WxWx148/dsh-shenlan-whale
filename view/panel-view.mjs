@@ -191,7 +191,7 @@ function statusTiles({ status, config, login, lastInboundAt = 0, now = Date.now(
   const currency = String(get(config, 'usage.currency') || 'CNY')
   const budget = Number(status['status.budget']) || 0
   const cost = Number(status['status.todayCost'])
-  const over = budget > 0 && Number.isFinite(cost) && cost > budget
+  const over = budget > 0 && Number.isFinite(cost) && cost >= budget
   // null 是「算不出来」，不是 0。直接丢给 countText/moneyText 会变成 0 或 ¥0.00，
   // 那正好是面板最容易撒的谎。
   const dash = (value) => (value === null || value === undefined ? undefined : value)
@@ -261,7 +261,7 @@ function statusTone(item, raw, { budget, cost }) {
   if (item.key === 'status.channel') return channelFace(raw).tone
   if (item.key === 'status.sandboxFuse') return raw && raw !== '正常' ? TONE.BAD : TONE.IDLE
   if (item.key === 'status.pendingConfig') return Number(raw) > 0 ? TONE.WARN : TONE.IDLE
-  if (item.key === 'status.todayCost') return budget > 0 && Number.isFinite(cost) && cost > budget ? TONE.BAD : TONE.IDLE
+  if (item.key === 'status.todayCost') return budget > 0 && Number.isFinite(cost) && cost >= budget ? TONE.BAD : TONE.IDLE
   return TONE.IDLE
 }
 
@@ -1385,6 +1385,21 @@ export function detailView(input = {}) {
     const today = usage ? safeCall(() => usage.today(at), {}) : {}
     const lifetime = usage && typeof usage.total === 'function' ? safeCall(() => usage.total(at), null) : null
     const tokens = (Number(today.input) || 0) + (Number(today.output) || 0)
+    // 「到底跟的 flash 还是别的」——之前的账只记总额，看不出模型；
+    // 这里按原始用量行拆一次，顺手把思考档位也带上（同名模型换了档，花费能差几倍）。
+    const byModel = usage && typeof usage.byModel === 'function' ? safeCall(() => usage.byModel(at), []) : []
+    const modelCards = []
+    if (Array.isArray(byModel) && byModel.length) {
+      const calls = byModel.reduce((n, one) => n + (Number(one.calls) || 0), 0)
+      const top = byModel[0]
+      modelCards.push({
+        label: '今天用的模型',
+        value: byModel.length === 1 ? String(top.model || '未知') : `${top.model} 等 ${byModel.length} 个`,
+        hint: `${countText(calls)} 次调用：${byModel
+          .map((one) => `${one.model}${one.effort ? `/${one.effort}` : '（默认档）'} ${countText(one.calls)} 次`)
+          .join('、')}`,
+      })
+    }
     return {
       ...base,
       kind: 'cards',
@@ -1394,6 +1409,7 @@ export function detailView(input = {}) {
         { label: '输入 token', value: countText(today.input), hint: '发给模型的上下文' },
         { label: '输出 token', value: countText(today.output), hint: '模型生成的正文' },
         { label: '合计', value: countText(tokens), hint: `一共 ${countText(today.calls)} 次调用` },
+        ...modelCards,
         {
           // 累计值和今日值放在同一页：两者一起看才知道「今天」在整段历史里占多少
           label: '累计总用量',

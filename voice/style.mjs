@@ -99,7 +99,7 @@ const HARD_LIMIT = 200
  * 预算卡太紧的话，最后一行（"别用「你说得对」开头"）会被砍掉 ——
  * 截掉的是最该留下的那句。宁可多花几十个 token，也别把规则砍半截。
  */
-const GUIDE_BUDGET = 400
+const GUIDE_BUDGET = 600
 
 /**
  * 「怎么说话」的规则块。
@@ -139,13 +139,15 @@ export function styleGuide(options = {}) {
     burstMax >= 2
       ? `- 多数时候一条就够；真要分也最多 ${burstMax} 条，只有换了话题才分，别把一个意思拆碎。`
       : '- 一条说完，不要拆成多条。',
-    '- 句尾不加句号，逗号和连接词都少用，靠换行断气；不用「…」收尾。',
-    '- 语气词该带就带：啊 吧 呢 嘛 呗 啦 哦 哈。',
-    '- 别用「你说得对」「我记下了」「我认」开头；也别装深沉：不用「这话/这事/这笔账/我有数/我守着/你往下讲/这话不轻/你自己信吗」，正常说「好/知道了/行/我错了/你说/我不想说」。',
-    '- 别端着：不把聊天写成台词或宣言；少用短促判断句、留白和反问制造分量，别每句都像有深意。该说“好/不知道/行/算了/你说得对”就直说；回答具体问题，不升华、不总结、不摆姿态。',
+    '- 句尾不加句号，句内停顿写逗号，不要拿空格代替逗号，连接词照常用；只有真的换了话题才另起一行；不用「…」收尾。',
+    '- 语气词该带就带（啊吧呢嘛呗啦哦哈），但别用「你说得对」「我记下了」开头；别装深沉：不用「这话/这事/这笔账/我有数/你往下讲/你自己信吗」，正常说「好/知道了/行/我错了/你说」。',
+    // 「不按文章来」是软建议，模型听不进去；点名 DS 汇报体实际吐出来的形状才有用。
+    // 并进这一行而不是新起一行：规则块有 400 字预算，多一行会挤掉渠道与详略规则。
+    '- 别端着：不写文章腔；不列清单、不编号、不写「一是…二是…」「首先其次最后」，分号改逗号。不升华不总结；该说“好/不知道/行/算了”就直说。',
   ]
   if (verbosity === 'brief') lines.push('- 简短点：一句能说完就别两句，别铺开讲。')
   else if (verbosity === 'chatty') lines.push('- 想多说就说，别自己掐掉半句，说完了再停。')
+  else lines.push('- 口语优先：像平时说话，别写成回答。')
   if (channel === 'group') lines.push('- 群里 1~2 条就够，别抢话，接不上就不接。')
   else if (channel === 'private') lines.push('- 私聊可以更松：损两句、开个玩笑、直接问都行。')
 
@@ -179,9 +181,46 @@ export function styleGuide(options = {}) {
  * @param {number} [options.maxParts] 最多几条（硬顶 4）
  * @returns {string[]}
  */
+/**
+ * 清掉模型偶尔吐出来的清单外壳（提示词只能劝，这里是出口兜底）。
+ * 只清标记，不动正文：
+ *   - 独立的标题行（「要点：」）整行丢掉；
+ *   - 行首的项目符号 / 数字编号（「- 」「1. 」）去掉；
+ *   - 排队词「首先/其次/再次/最后，」换成换行，保住分句边界，
+ *     否则「其次，得改」删成「得改」会被黏回上一句；
+ *   - 「一是…二是…」去掉排队词并把分号改成逗号。
+ * 自然用法不误伤：「最后一次」「一二三都说了」都在词中或句中，不匹配。
+ */
+function stripListMarkup(source) {
+  const out = []
+  for (const raw of source.split('\n')) {
+    let line = raw.trim()
+    if (!line) continue
+    // 纯标题行：「要点：」「下面是：」——后面没有正文，整行丢。
+    if (/^[^\n：:]{1,12}[：:]$/.test(line)) continue
+    // 标题前缀 + 清单正文：「问题四条：一是…」——只去掉前缀。
+    line = line.replace(/^[^\n：:]{1,12}[：:]\s*(?=(?:[-*•]\s|\d+[.、]\s|一是|二是|三是|四是|五是))/, '')
+    // 行首项目符号 / 数字编号。
+    line = line.replace(/^(?:[-*•]\s+|\d+[.、]\s*)/, '')
+    // 「首先，其次，最后，」：全局换成换行，保留分句边界。
+    if (/(?:首先|其次|再次|最后)[，,]/.test(line)) {
+      line = line.replace(/(?:首先|其次|再次|最后)[，,]\s*/g, '\n')
+    }
+    // 「一是…二是…」：去排队词、分号改逗号。
+    if (/(?:一是|二是|三是|四是|五是)/.test(line)) {
+      line = line.replace(/(?:一是|二是|三是|四是|五是)/g, '').replace(/[；;]/g, '，')
+    }
+    for (const one of line.split('\n')) {
+      const trimmed = one.trim()
+      if (trimmed) out.push(trimmed)
+    }
+  }
+  return out.join('\n')
+}
+
 export function splitBursts(text, options = {}) {
   const maxParts = Math.max(1, Math.min(BURST_MAX, Number(options.maxParts) || BURST_DEFAULT))
-  const source = String(text || '').replace(/\r\n?/g, '\n').trim()
+  const source = stripListMarkup(String(text || '').replace(/\r\n?/g, '\n').trim())
   if (!source) return []
 
   // 一行 = 模型自己写的一段话。行与行之间是硬边界。

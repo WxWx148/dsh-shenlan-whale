@@ -82,19 +82,27 @@ export function listWants(dir, options = {}) {
   return rows.map((item, index) => ({ ...item, no: index + 1 }))
 }
 
-/** 按序号（列表里的 no）或 id 找一条 */
-function locate(items, target) {
+/**
+ * 与 listWants 用同一套编号口径：界面上给主人看的 no 是「非 dropped 倒序」的序号，
+ * 这里必须按同一张表定位，否则列表里夹着 done 项时，按界面编号操作会落到别人身上
+ * （实测：界面第 3 条是 B，删掉的却是 A —— 不可逆的数据错误）。
+ * 数字编号按可见列表取；id 仍可在全部条目里找（程序侧精确指向）。
+ */
+function locateVisible(data, target) {
   const key = String(target || '').trim()
   if (!key) return null
-  if (/^\d+$/.test(key)) return items[Number(key) - 1] || null
-  return items.find((item) => item.id === key) || null
+  if (/^\d+$/.test(key)) {
+    const visible = data.items.filter((item) => item.status !== 'dropped').slice().reverse()
+    return visible[Number(key) - 1] || null
+  }
+  return data.items.find((item) => item.id === key) || null
 }
 
 export function resolveWant(dir, target, now = Date.now()) {
   const data = load(dir)
-  const open = data.items.filter((item) => item.status === 'open').reverse()
-  const item = locate(open, target)
+  const item = locateVisible(data, target)
   if (!item) return { ok: false, error: '没有这条需求' }
+  if (item.status !== 'open') return { ok: false, error: '这条已经处理过了' }
   item.status = 'done'
   item.resolvedAt = now
   const saved = save(dir, data)
@@ -103,9 +111,9 @@ export function resolveWant(dir, target, now = Date.now()) {
 
 export function dropWant(dir, target) {
   const data = load(dir)
-  const open = data.items.filter((item) => item.status === 'open').reverse()
-  const item = locate(open, target)
+  const item = locateVisible(data, target)
   if (!item) return { ok: false, error: '没有这条需求' }
+  if (item.status !== 'open') return { ok: false, error: '这条已经处理过了' }
   item.status = 'dropped'
   item.droppedAt = Date.now()
   const saved = save(dir, data)

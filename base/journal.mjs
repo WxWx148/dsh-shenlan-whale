@@ -33,7 +33,7 @@
  *   而不是猜一个位置接着读 —— 宁可说「没有更早的了」。
  */
 
-import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs'
+import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import path from 'node:path'
 
 /** 单个文件上限。8MB ≈ 一万多条审计，够翻很久也不会一次读爆内存 */
@@ -475,6 +475,88 @@ export class Journal {
       } catch {}
     }
     return { removed }
+  }
+
+  /**
+   * 按「记录时间」清历史：轮转文件按 mtime 删，主文件逐行裁掉超过 keepDays 的。
+   *
+   * 为什么只靠 trim() 不够：主文件要写满 8MB 才轮转。一天只写两百多 KB 的话，
+   * 保留期早就过了它也不会滚动，旧记录就一直躺在主文件里。而主文件一旦超过
+   * 25000 行就不再进解析缓存（见 #remember），面板每开一次都要整份重读 + JSON.parse
+   * —— 实测审计 50772 行时，每次打开都在重新解析 4.5MB。
+   *
+   * 安全性（这几条比省空间重要）：
+   *   · 先读第一条记录的时间戳做廉价判断：不值得裁就连一次整读都不做；
+   *   · 真要裁时先关写句柄再 rename —— 句柄跟着 inode 走，不关就会把新记录
+   *     写进已经被换掉的那份文件里；
+   *   · 解析不出来的行**保留**：不猜它属于哪一天，宁可多留一行也不删错；
+   *   · 裁完清空缓存、体积标未知，下次读重新建。
+   *
+   * @param {{keepDays?:number}} [options]
+   * @returns {{ok:boolean, keepDays:number, removed:number[], dropped:number, kept:number}}
+   */
+  compact(options = {}) {
+    const keepDays = Math.max(1, Number(options.keepDays) || 7)
+    const cutoff = this.now() - keepDays * 24 * 60 * 60 * 1000
+    const { removed } = this.trim({ keepDays })
+    const main = this.file(0)
+    const nothing = { ok: true, keepDays, removed, dropped: 0, kept: 0 }
+    if (!existsSync(main)) return nothing
+    // 这些文件按时间追加，第一条就是最老的。它都没过期，整份都不用看。
+    if (this.#firstTs(main) >= cutoff) return nothing
+
+    let text = ''
+    try {
+      text = readFileSync(main, 'utf8')
+    } catch {
+      return { ...nothing, ok: false }
+    }
+    const keep = []
+    let dropped = 0
+    for (const line of text.split('\n')) {
+      if (!line) continue
+      let ts = 0
+      try {
+        ts = Number(JSON.parse(line)?.ts) || 0
+      } catch {
+        ts = 0
+      }
+      if (!ts || ts >= cutoff) keep.push(line)
+      else dropped += 1
+    }
+    if (!dropped) return { ...nothing, kept: keep.length }
+
+    try {
+      this.#closeHandle()
+      const tmp = main + '.compact'
+      writeFileSync(tmp, keep.length ? keep.join('\n') + '\n' : '', 'utf8')
+      renameSync(tmp, main)
+      this.#cache.clear()
+      this.#size = -1
+    } catch {
+      // 裁失败不要紧：旧记录还在原文件里，明天再试一次
+      return { ok: false, keepDays, removed, dropped: 0, kept: keep.length }
+    }
+    return { ok: true, keepDays, removed, dropped, kept: keep.length }
+  }
+
+  /** 主文件第一条记录的时间戳。读不出来返回 0，让调用方按「要整份看」处理 */
+  #firstTs(file) {
+    let fd = -1
+    try {
+      fd = openSync(file, 'r')
+      const buf = Buffer.alloc(512)
+      const size = readSync(fd, buf, 0, buf.length, 0)
+      if (!size) return 0
+      const line = buf.subarray(0, size).toString('utf8').split('\n')[0]
+      return Number(JSON.parse(line)?.ts) || 0
+    } catch {
+      return 0
+    } finally {
+      if (fd >= 0) {
+        try { closeSync(fd) } catch {}
+      }
+    }
   }
 }
 

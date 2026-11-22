@@ -11,7 +11,8 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { OneBotChannel, friendlySendError, toRaw } from '../channel/index.mjs'
+import { OneBotChannel, friendlySendError, requestKind, toRaw } from '../channel/index.mjs'
+import { textOf } from '../facts/index.mjs'
 import { KIND, SCOPE } from '../facts/index.mjs'
 
 let passed = 0
@@ -145,6 +146,49 @@ await check('戳一戳与入群申请不再被丢掉：翻成通知，带齐后�
   // 好友申请走私聊范围：判错范围会让它把陌生人当成群友
   const friend = toRaw({ post_type: 'request', flag: 'f-2', sub_type: 'friend', user_id: 20003, time: 1 })
   assert.equal(friend.scope, SCOPE.PRIVATE)
+})
+
+await check('拉它进群（request_type=group / sub_type=invite）不会被当成加好友', () => {
+  // 线上 15:49 原包：老大把它拉进群 300000001，NapCat 推的是
+  // sub_type=invite。旧代码拿 /group/ 去试 sub_type，判成好友，
+  // 于是给它自己发了「有人申请加好友（QQ 200000001）」—— 主人一脸问号。
+  const invite = toRaw({
+    post_type: 'request',
+    request_type: 'group',
+    sub_type: 'invite',
+    group_id: 300000001,
+    user_id: 200000001,
+    flag: 'flag-invite',
+    time: 1,
+  })
+  assert.equal(invite.scope, SCOPE.GROUP)
+  assert.equal(invite.payload.request.requestType, 'group')
+  const kind = requestKind(invite.payload.request)
+  assert.equal(kind.scope, 'group')
+  assert.equal(kind.invite, true, 'invite 是「有人拉我进群」，与「有人申请进群」不是一件事')
+  assert.equal(kind.groupId, '300000001')
+  assert.equal(kind.subType, 'invite', '回执要带这个 sub_type，否则 set_group_add_request 批不动')
+
+  // 别人申请进它所在的群：同样 group，但不是 invite
+  const add = requestKind({ requestType: 'group', subType: 'add', groupId: '30001', userId: '20002' })
+  assert.equal(add.scope, 'group')
+  assert.equal(add.invite, false)
+
+  // 好友申请没有 group_id，sub_type 也是空的（真实 NapCat 就是这样）
+  const friendReq = requestKind({ requestType: 'friend', subType: '', userId: '20003', flag: 'f-3' })
+  assert.equal(friendReq.scope, 'friend')
+  assert.equal(friendReq.invite, false)
+})
+
+await check('正文取法：onRaw 阶段在顶层 text，打标之后才进 payload', () => {
+  const raw = toRaw(groupMsg({ message: [{ type: 'text', data: { text: '同意入群 300000001' } }] }), { selfId: SELF })
+  assert.equal(raw.payload.text, undefined, 'onRaw 阶段 payload 里没有正文')
+  // 线上 16:04 就是读的 payload.text：拿到空串 → 审批拦截一条都没匹配上 →
+  // 「同意入群」被当成聊天交给模型，模型回「行，这就进去」，群一个没进。
+  assert.equal(textOf(raw), '同意入群 300000001')
+  // 打标之后正文搬进 payload，顶层的没了 —— 两种形状都要取得到
+  assert.equal(textOf({ payload: { text: '同意' } }), '同意')
+  assert.equal(textOf({}), '')
 })
 
 /** 假 socket：能记录发出去的帧，也能模拟服务端推消息 */
@@ -326,6 +370,26 @@ await check('引用图：get_msg 取不到时从本会话历史补回图片', as
   assert.equal(got.images.length, 1)
   assert.equal(got.images[0].file, 'quote.jpg')
   assert.equal(got.sender, '饕餮龙弑')
+})
+
+await check('删好友：走 delete_friend，user_id 传数字', async () => {
+  const channel = new OneBotChannel({ config: { channel: { enabled: true, wsUrl: 'ws://x' } } })
+  const seen = []
+  channel.sendRaw = async (action, params) => { seen.push({ action, params }); return {} }
+  await channel.deleteFriend('10001')
+  assert.deepEqual(seen, [{ action: 'delete_friend', params: { user_id: 10001 } }])
+})
+
+await check('好友请求：同意/拒绝都走 set_friend_add_request，flag 原样带回去', async () => {
+  const channel = new OneBotChannel({ config: { channel: { enabled: true, wsUrl: 'ws://x' } } })
+  const seen = []
+  channel.sendRaw = async (action, params) => { seen.push({ action, params }); return {} }
+  await channel.setFriendRequest('flag-f1', true)
+  await channel.setFriendRequest('flag-f2', false)
+  assert.deepEqual(seen, [
+    { action: 'set_friend_add_request', params: { flag: 'flag-f1', approve: true } },
+    { action: 'set_friend_add_request', params: { flag: 'flag-f2', approve: false } },
+  ])
 })
 
 await check('加群请求：同意/拒绝都走 set_group_add_request，flag 原样带回去', async () => {

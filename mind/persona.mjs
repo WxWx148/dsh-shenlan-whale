@@ -33,7 +33,11 @@ import path from 'node:path'
  * 为什么是这几节：它们不是「说话习惯」，是「他/她是谁」和「不能越过什么」。
  * 一次跑偏的自动改写如果能把「私事永远是私事」删掉，那就不是自主维护，是失忆。
  */
-export const CORE_SECTIONS = Object.freeze(['一、底色', '四、边界', '六、连续性（生命线）'])
+export const CORE_SECTIONS = Object.freeze(['一、最高优先级', '二、底色', '六、连续性（生命线）', '八、边界'])
+
+// 旧灵魂文件的编号：已经写进用户数据目录的文件不会因为换模板就自动改编号，
+// 这些旧标题仍然按核心节保护，免得一次改写把「底色」「边界」抹掉。
+const LEGACY_CORE_SECTIONS = Object.freeze(['一、底色', '四、边界'])
 
 /**
  * 「学来的手感」那一节。
@@ -41,9 +45,9 @@ export const CORE_SECTIONS = Object.freeze(['一、底色', '四、边界', '六
  * 它是深蓝自己攒出来的 —— 看到新的共同习惯就补进来，看到失效的旧规矩就删掉。
  * 所以它不在核心节里：核心节护的是「我是谁」，这一节护的是「说话手感」。
  */
-const HABIT_SECTION = '七、学来的手感'
+const HABIT_SECTION = '九、学来的手感'
 
-/** 人设文件的节标题识别：「## 一、底色」或「一、底色」都行 */
+/** 人设文件的节标题识别：「## 二、底色」或「二、底色」都行 */
 const SECTION_RE = /^(?:#{1,3}\s*)?([一二三四五六七八九十]+、[^\n]*)$/gm
 
 /** 人设正文总长上限：超了就不是人设，是作文 */
@@ -94,7 +98,7 @@ export function parseSections(text) {
     return {
       title: mark.title,
       body: source.slice(mark.bodyStart, end).trim(),
-      core: CORE_SECTIONS.includes(mark.title),
+      core: CORE_SECTIONS.includes(mark.title) || LEGACY_CORE_SECTIONS.includes(mark.title),
     }
   })
   return { head, sections }
@@ -119,8 +123,8 @@ export function renderSections(parsed) {
 /**
  * 节标题能不能对上。
  *
- * 比对时忽略前缀标记与空白：「## 一、底色」和「一、底色」是同一节。
- * 模型改写时最容易在这里栽：它写成「一、底色（核心）」就找不到节了。
+ * 比对时忽略前缀标记与空白：「## 二、底色」和「二、底色」是同一节。
+ * 模型改写时最容易在这里栽：它写成「二、底色（核心）」就找不到节了。
  */
 export function matchSection(sections, title) {
   const key = String(title || '').trim().replace(/^#+\s*/, '')
@@ -203,7 +207,7 @@ export class PersonaBook {
   }
 
   /**
-   * 把学到的手感沉淀进「七、学来的手感」那一节。
+   * 把学到的手感沉淀进「九、学来的手感」那一节。
    *
    * 为什么要有这一步：
    *   学到的差距每次都是从数据现算的 —— 算一次用一次，session 一关就没了。

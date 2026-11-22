@@ -118,7 +118,7 @@ export function digestForward(nodes = [], options = {}) {
       continue
     }
     const body = block.text.length > maxLine ? `${block.text.slice(0, maxLine)}…（这条较长，已截断）` : block.text
-    const line = `${block.at ? `[${timeText(block.at)}] ` : ''}${block.sender ? `${block.sender}：` : ''}${body}${block.images && !/[图片]/.test(body) ? '［附图］' : ''}`
+    const line = `${block.at ? `[${timeText(block.at)}] ` : ''}${block.sender ? `${block.sender}：` : ''}${body}${block.images && !body.includes('[图片]') ? '［附图］' : ''}`
     if (used + line.length > maxChars) {
       // 一条都还没放进去时不能截：否则每次翻页都返回同一段空内容，
       // 调用方永远前进不了 —— 线上就卡在这里（反复调、永远「还差 8 条」）。

@@ -92,6 +92,11 @@ export class Guard {
       this.mutedBy.delete(key)
       return { ok: true, was, conversation: key }
     }
+    // 指定了某个会话、但它没被单独静音过：那全局静音是主人另一回事下的令
+    // （私聊「闭嘴30分钟」只设 mutedUntil，不记 mutedBy），不能在这里顺手清掉。
+    // 曾经这里直接落去清 mutedUntil —— 在 A 群说句「恢复说话」就把全局静音解了，
+    // 主人明明只想让那一个群开口，结果所有群和私聊都开始发言。
+    if (key) return { ok: true, was: 0, conversation: key }
     const was = this.mutedUntil
     this.mutedUntil = 0
     return { ok: true, was }
@@ -217,8 +222,12 @@ export class Guard {
     // 立刻破功；要恢复必须在群里说“恢复说话”。私聊的全局静音仍豁免主人。
     const muted = this.muted(at, key)
     if (muted && !(owner && !key.startsWith('group:'))) {
-      const left = Math.max(1, Math.ceil((this.mutedUntil - at) / 60_000))
-      return { ok: false, why: 'muted', text: `安静中（还有 ${left} 分钟）`, retryAfterMs: this.mutedUntil - at }
+      // 群级静音时 mutedUntil 是 0，不能拿它算“还有几分钟”。
+      const until = key.startsWith('group:')
+        ? (Number(this.mutedBy.get(key)) || this.mutedUntil)
+        : this.mutedUntil
+      const left = Math.max(1, Math.ceil((until - at) / 60_000))
+      return { ok: false, why: 'muted', text: `安静中（还有 ${left} 分钟）`, retryAfterMs: until - at }
     }
     if (this.quiet(at) && !owner) return { ok: false, why: 'night', text: '现在是夜间静音时段' }
 

@@ -13,7 +13,7 @@ import path from 'node:path'
 import { Runtime } from '../app/index.mjs'
 import { Guard } from '../decide/index.mjs'
 import { Usage } from '../facts/index.mjs'
-import { Turn, buildPrompt, parseToolCalls, splitReply, stripToolMarks } from '../turn/index.mjs'
+import { Turn, buildPrompt, deTic, limitParts, looksInternal, parseToolCalls, splitReply, stripToolMarks } from '../turn/index.mjs'
 import { AttentionDesk } from '../decide/index.mjs'
 import { TypingDesk } from '../voice/index.mjs'
 import { KIND, SCOPE, SOURCE } from '../facts/index.mjs'
@@ -120,6 +120,19 @@ await check('长内容按句末断开，不切在句子中间', () => {
 await check('超过上限就合并到最后一条，绝不多发', () => {
   const parts = splitReply('一。二。三。四。五。六。', { maxParts: 2 })
   assert.equal(parts.length, 2)
+})
+
+await check('整轮条数收口：[split] 分四段、上限 2，也只发 2 条', () => {
+  // 回归：19:36 一轮发了 4 条，而面板设的是 2。
+  // 原因是 maxParts 被逐段传进 splitReply，段数一多总条数就成了 段数×maxParts。
+  assert.deepEqual(limitParts(['一', '二'], 2), ['一', '二'], '没超就不动')
+  const out = limitParts(['一', '二', '三', '四'], 2)
+  assert.equal(out.length, 2, '上限 2 就只发 2 条')
+  assert.equal(out[0], '一')
+  assert.equal(out[1], '二\n三\n四', '尾巴并成一条，内容一个字都不能丢')
+  assert.equal(limitParts(['一', '二', '三'], 4).length, 3, '上限 4 时三条照发')
+  assert.equal(limitParts(['一', '二', '三', '四', '五'], 99).length, 4, '硬顶 4，不能靠配置放开')
+  assert.equal(limitParts([], 2).length, 0, '空数组还是空')
 })
 
 await check('空内容返回空数组（空消息不该发出去）', () => {
@@ -244,6 +257,18 @@ await check('私聊/群聊退群：退出群聊 ID 先确认，确认后才调�
   await turn.handle(raw({ from: OWNER, text: '确认退群 300000002' }))
   await new Promise((r) => setTimeout(r, 20))
   assert.deepEqual(left, ['300000002'])
+})
+
+await check('写剧情时带角色认知边界：不把作者视角塞给角色', () => {
+  const prompt = buildPrompt({
+    event: { payload: { text: '继续写这段剧情' }, from: OWNER, scope: 'private', tags: ['is_owner'] },
+    persona: { name: '深蓝' },
+  })
+  assert.match(prompt, /角色认知边界/)
+  assert.match(prompt, /不要把作者知道的设定/)
+  assert.match(prompt, /不要为了推进剧情让他突然推理出超出感知的信息/)
+  assert.match(prompt, /深蓝作为助手可以知道/)
+  assert.match(prompt, /不要把这些后台知识当成角色已知/)
 })
 
 await check('主人指令优先：不能反驳拒绝或拿“没能力”推掉', () => {
@@ -972,6 +997,95 @@ await check('没装配限流器：不崩，消息照样出去', async () => {
   assert.equal(ctx.sent.length, 1, '消息要发出去')
   assert.equal(ctx.sent[0].text, '嗯，知道了')
 })
+
+await check('messageId 只在 payload：引用回复与原生语音都要拿得到', async () => {
+  // 回归：facts/event.mjs 的冻结事件顶层没有 messageId，它只挂在 payload 里。
+  // 早先两处都读 event.messageId（恒 undefined），引用框挂不上、原生转写从不走。
+  const ctx = open()
+  const calls = []
+  ctx.channel.say = async (scope, target, text, options) => {
+    calls.push({ scope, target, text, replyTo: options?.replyTo })
+    return { message_id: calls.length }
+  }
+  const turn = makeTurn(ctx)
+  await turn.handle(raw({
+    scope: SCOPE.GROUP,
+    atMe: true,
+    payload: { groupId: '555', messageId: 'msg-42', replyId: 'msg-7' },
+  }))
+  await new Promise((r) => setTimeout(r, 30))
+  assert.ok(calls.length > 0, '一条都没发出去')
+  assert.equal(calls[0].replyTo, 'msg-42', '引用回复要挂上对方那条消息，不能是空串')
+
+  // 原生语音转写：给一个带 voices 的事件，channel.getVoiceText 应被调用且拿到 payload.messageId。
+  const ctx2 = open()
+  let heardWith = null
+  ctx2.channel.getVoiceText = async (id) => { heardWith = id; return { ok: true, text: '原生转写结果' } }
+  ctx2.channel.getRecord = async () => ({ base64: '' })
+  ctx2.runtime.transcribeFile = async () => ({ ok: true, text: '外部兜底' })
+  const turn2 = makeTurn(ctx2)
+  await turn2.handle(raw({
+    payload: { messageId: 'msg-88', voices: [{ file: 'voice.amr' }] },
+  }))
+  assert.equal(heardWith, 'msg-88', '原生转写要拿到 payload.messageId，不能因顶层字段缺失被跳过')
+})
+
+await check('群聊接话概率：叫名字也掷骰，真 @ 与主人仍必接', async () => {
+  // 回归：面板的「群聊接话概率」必须对叫名字/在吗这类软触发生效，
+  // 否则写 30% 而群里每句带名字都接，等于开关空转。
+  const probe = async (chance, over) => {
+    const ctx = open()
+    runtimeChance(ctx, chance)
+    let sent = 0
+    ctx.channel.say = async () => { sent += 1; return { message_id: sent } }
+    const turn = makeTurn(ctx)
+    await turn.handle(raw({ scope: SCOPE.GROUP, payload: { groupId: '555' }, ...over }))
+    await new Promise((r) => setTimeout(r, 20))
+    return sent
+  }
+  // 叫名字：0% 不接，100% 接
+  assert.equal(await probe(0, { text: '深蓝 你在吗' }), 0, '概率 0 时叫名字不该接')
+  assert.equal(await probe(100, { text: '深蓝 你在吗' }), 1, '概率 100 时叫名字该接')
+  // 真 @：0% 也要接（硬豁免保留）
+  assert.equal(await probe(0, { text: '在吗', atMe: true }), 1, '真 @ 不受概率限制')
+  // 主人没被点到的群消息：按群规则走，不硬接（曾做成「主人说一句就回」，群里太吵）
+  assert.equal(await probe(0, { from: OWNER, text: '你学会引用消息了' }), 0, '主人没被点到时不该硬接')
+  // 主人 @ 了别人 = 明显在跟别人说，不抢
+  assert.equal(
+    await probe(0, { from: OWNER, text: '老王你去看下', payload: { groupId: '555', atOthers: ['999'] } }),
+    0,
+    '主人 @ 别人时不该抢话',
+  )
+})
+
+await check('群聊只拦内部排障内容，正常聊天不误杀', () => {
+  // 实测它把【现象】/【依据】/channel/onebot.mjs:300 整段发进了群。
+  assert.equal(looksInternal('【现象】私聊链路是通的，但没拿到运行日志'), true)
+  assert.equal(looksInternal('channel/onebot.mjs:300 私聊和群聊都按同一个来源分'), true)
+  assert.equal(looksInternal('返回 sandbox_denied，原因是 owner 没批这次操作'), true)
+  // 正常聊天不能被杀
+  assert.equal(looksInternal('我顺着头像挑的，你觉得行吗'), false)
+  assert.equal(looksInternal('催更啊，我这不正叼着笔吗'), false)
+  assert.equal(looksInternal('这游戏我玩过，副本挺难的'), false)
+})
+
+await check('口癖出站前改掉，正常中文不能误伤', () => {
+  // 人设 §三 明令不用的模型腔，提示词压不住（实测一天 23 次），只能在出站前改。
+  assert.equal(deTic('这事翻篇').text, '这件事翻篇')
+  assert.equal(deTic('我有数，你往下讲').text, '我知道，你接着说')
+  assert.equal(deTic('这话不轻').text, '说得挺重')
+  assert.equal(deTic('这笔账我守着').text, '这件事我记着')
+  // 下面这些是正常中文，一个都不能动
+  assert.equal(deTic('我认号不认名').text, '我认号不认名')
+  assert.equal(deTic('我认下了，这声大哥我认').text, '我认下了，这声大哥我认')
+  assert.equal(deTic('这件事我早说了').text, '这件事我早说了')
+})
+
+function runtimeChance(ctx, chance) {
+  ctx.runtime.setConfig('group.followUpChance', chance, { confirm: false })
+  ctx.runtime.setConfig('group.followUpMaxTurns', 9999, { confirm: false })
+  ctx.runtime.setConfig('guard.perMinute', 9999, { confirm: false })
+}
 
 for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
 console.log(`\n${failed.length ? '✗' : '✓'} 回合用例：${passed} 项通过`)

@@ -104,8 +104,10 @@ export function manifestDerive() {
 export function manifestCheck() {
   const problems = []
   const cov = coverage(Object.keys(flatten(DEFAULTS)))
-  for (const key of cov.missing) problems.push(`可编辑项没有默认值：${key}`)
-  for (const key of cov.extra) problems.push(`默认值没有面板项：${key}`)
+  // coverage 的口径：missing = 配置里有、面板上没登记；extra = 面板登记了、配置里没这个键。
+  // 两条文案以前正好写反 —— 集合相等（ok:true）时看不出来，一旦失衡会把排查带向反方向。
+  for (const key of cov.missing) problems.push(`默认值没有面板项：${key}`)
+  for (const key of cov.extra) problems.push(`可编辑项没有默认值：${key}`)
 
   const groupIds = new Set(PANEL_GROUPS.map((group) => group.id))
   for (const item of PANEL_ITEMS) {

@@ -17,12 +17,18 @@ import path, { join } from 'node:path'
 
 import { CdpSession, closeTarget, findBrowser, freePort, killTree, launchBrowser, newTarget, waitForDevTools } from './cdp.mjs'
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-function checkTargetUrl(raw) {
+function checkTargetUrl(raw, options = {}) {
   try {
     const u = new URL(String(raw || ''))
     if (!/^https?:$/.test(u.protocol)) return { ok: false, why: '只允许 http(s)' }
     const host = u.hostname.toLowerCase()
-    if (/^(localhost|127\.|0\.0\.0\.0|::1|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host) || /\.local$/.test(host)) return { ok: false, why: '拒绝本机/内网地址' }
+    // 「允许访问内网地址」是个高风险开关（面板标了 HIGH）：调用方已经把
+    // browser.allowPrivate 传进来了，但这里以前只收一个参数，第二参数被丢掉 ——
+    // 于是面板拨了开关毫无反应。默认仍拒绝内网，只有显式 true 才放行。
+    const allowPrivate = options?.allowPrivate === true
+    if (!allowPrivate && (/^(localhost|127\.|0\.0\.0\.0|::1|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host) || /\.local$/.test(host))) {
+      return { ok: false, why: '拒绝本机/内网地址' }
+    }
     return { ok: true, url: u.toString() }
   } catch { return { ok: false, why: '链接不合法' } }
 }

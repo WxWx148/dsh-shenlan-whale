@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 「开关落到实处 + 自主活动独立计量」验收用例。
  *
  * 两件事以前都只能靠人眼在界面上看：
@@ -21,7 +21,7 @@ import { activitySpend, activityUsageView, usageOf, ACTIVITY_KINDS } from '../li
 import { configureNet, netStatus, checkNet, lastNetDenied, readWeb, searchWebDetailed } from '../ability/index.mjs'
 import { BEHAVIOR_GATES, CRITICAL_SWITCHES, scanUngated } from '../scripts/check-config-consumers.mjs'
 import { Turn } from '../turn/index.mjs'
-import { Guard } from '../decide/index.mjs'
+import { Dedupe, Guard } from '../decide/index.mjs'
 
 let passed = 0
 const failed = []
@@ -274,13 +274,13 @@ await check('自主改人设：self.enabled 关掉就真的改不了，开了就
   // 开着：改得动
   const before = runtime.personaText()
   assert.ok(before.length > 0, '出厂人设要先落盘')
-  const ok = await tools.call('revise_persona', { section: '二、怎么说话', text: '一条一个念头，不超过二十字。' })
+  const ok = await tools.call('revise_persona', { section: '三、怎么说话', text: '一条一个念头，不超过二十字。' })
   assert.equal(ok.ok, true, '开着时应该改得动')
   assert.match(runtime.personaText(), /不超过二十字/)
 
   // 关掉：改不动，而且要说清为什么
   runtime.config.self.enabled = false
-  const denied = await tools.call('revise_persona', { section: '二、怎么说话', text: '这一条不该写得进去。' })
+  const denied = await tools.call('revise_persona', { section: '三、怎么说话', text: '这一条不该写得进去。' })
   assert.equal(denied.ok, false, '关掉后必须拒绝')
   assert.match(denied.error, /关着/)
   assert.doesNotMatch(runtime.personaText(), /这一条不该写得进去/, '拒绝了就必须真没写进去')
@@ -357,8 +357,15 @@ await check('防复读：同一条消息不回两遍，但主人再问一遍必�
   runtime.dedupe.noteText(conversation, first, 'round-1')
   assert.equal(runtime.dedupe.checkText(conversation, first, 'round-1').duplicate, true, '同一轮紧接着说同一句要被拦')
 
-  // 二、跨轮说同一句 → 放行（主人再问一遍，深蓝得再答一遍）
-  assert.equal(runtime.dedupe.checkText(conversation, first, 'round-2').duplicate, false, '跨轮不能拦')
+  // 二、跨轮紧接着说同一句 → 也要拦。
+  // 口径变化（2026-11-20）：以前「跨轮一律放行」，但线上 19:40:39 与 19:40:56
+  // 同一段 30 多字的话在两轮里各发了一遍（用户看到的就是刷屏）。
+  // 「主人要求再说一遍」用的几乎都是短句，所以短句仍按老口径放行 —— 见第三条。
+  assert.equal(runtime.dedupe.checkText(conversation, first, 'round-2').duplicate, true, '长句跨轮重弹要拦')
+
+  // 三、短句跨轮 → 放行（「再说一遍」「好的」这类不能拦，否则就不理人了）
+  runtime.dedupe.noteText(conversation, '好', 'round-3')
+  assert.equal(runtime.dedupe.checkText(conversation, '好', 'round-4').duplicate, false, '短句跨轮必须放行')
 
   // 三、同一条消息 id → 拦（掉线补回复读）
   runtime.dedupe.noteMessage(conversation, 'msg-1')
@@ -366,6 +373,15 @@ await check('防复读：同一条消息不回两遍，但主人再问一遍必�
 
   // 四、新的消息 id → 放行
   assert.equal(runtime.dedupe.checkMessage(conversation, 'msg-2').duplicate, false, '新消息必须能回')
+
+  // 五、过了 30 秒窗口 → 长句也放行（主人隔一会儿再问，必须能再答）
+  {
+    let clock = 1_000_000
+    const d = new Dedupe({ now: () => clock })
+    d.noteText('private:x', '这个功能怎么开我看看啊', 'r1')
+    clock += 31_000
+    assert.equal(d.checkText('private:x', '这个功能怎么开我看看啊', 'r2').duplicate, false, '过了窗口要放行，不能永久封口')
+  }
 
   runtime.close()
   rmSync(dir, { recursive: true, force: true })

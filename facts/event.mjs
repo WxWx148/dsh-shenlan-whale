@@ -257,3 +257,20 @@ export function needsReply(event) {
   if (event.scope === SCOPE.PRIVATE || event.scope === SCOPE.PANEL) return true
   return has(event, TAG.AT_ME) || has(event, TAG.MENTIONED_NAME)
 }
+
+/**
+ * 一条事件的正文 —— 打在哪儿都能取到。
+ *
+ * 为什么需要这个函数：正文在两个阶段放在两个地方。
+ *   · 通道层 `toRaw()` 的产出：**顶层 `text`**，payload 里没有；
+ *   · 打标之后（`EventTagger`）：顶层 `text` 被搬进 `payload.text`（顶层不再保留）。
+ * 于是 `onRaw` 阶段读 `payload.text` 永远拿到空串 —— 线上就出了这么一次：
+ * 主人回「同意入群 300000001」，onRaw 里那段审批拦截读到空文本，
+ * 一句都没匹配上，指令交给模型去「意会」，模型回一句「行，这就进去」，
+ * 群一个都没进，待批队列还挂在原地。
+ */
+export function textOf(event) {
+  if (!event || typeof event !== 'object') return ''
+  const value = event.text ?? event.payload?.text
+  return String(value === null || value === undefined ? '' : value).trim()
+}

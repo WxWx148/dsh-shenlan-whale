@@ -19,6 +19,7 @@
  */
 
 import { KIND, SCOPE, TAG, has } from '../facts/index.mjs'
+import { parseControl } from './control.mjs'
 
 /** 兴趣词的概念扩展：不是精确匹配，而是同一类说法 */
 const INTEREST_CONCEPTS = Object.freeze({
@@ -139,7 +140,11 @@ export function route(event, ctx = {}) {
     if (event.scope === SCOPE.PRIVATE) return { behavior: BEHAVIOR.REPLY, trigger: 'private', reason: '私聊' }
     // 主人在群里说「闭嘴 / 恢复说话」是控制指令，不一定 @；
     // 不在这里放行，后面的静音检查会先执行，指令永远到不了处理分支。
-    if (has(event, TAG.IS_OWNER) && /^(?:(?:这个|本|全)?群(?:里)?\s*)?(?:(?:确认)?(?:退出群聊|退出群|退群)\s*\d+|(?:闭嘴|安静|安静点|消停点|先别说了|恢复说话|解除静音|不用安静了|出来吧|可以说话了))(?:[，,\s]|$)/.test(String(event.payload?.text || '').trim())) {
+    //
+    // 判定交给 decide/control.mjs 那一份 —— 以前这里自己写了一遍正则，
+    // 锚死在句首，于是「你闭嘴」「给我闭嘴」在两边都匹配不上：
+    // 它当普通聊天，回个「好」，然后接着说话。
+    if (has(event, TAG.IS_OWNER) && parseControl(String(event.payload?.text || ''))) {
       return { behavior: BEHAVIOR.REPLY, trigger: 'owner_group_control', reason: '主人在群里下的静音/恢复指令' }
     }
     if (has(event, TAG.AT_ME)) return { behavior: BEHAVIOR.REPLY, trigger: 'at_me', reason: '被 @ 了' }

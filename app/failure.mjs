@@ -105,6 +105,29 @@ export const FAILURES = Object.freeze({
     hint: '看返回的具体原因；配置类去「设置」页，运行类去「诊断」页',
     retry: true,
   },
+  // 说说（qzone.post）这四个码曾被 action.mjs 用到却没登记，
+  // 全被 failure() 降级成 INTERNAL——用户只看到「宿主这边出错了」，
+  // 明明是开关没开、今天发够了，却得去翻日志。
+  QZONE_DISABLED: {
+    message: '说说功能还没开',
+    hint: '「设置」页打开「允许发 QQ 空间说说」就能发',
+    retry: false,
+  },
+  QZONE_NOT_WIRED: {
+    message: '这个通道发不了说说',
+    hint: '「连接」页确认用的是支持 QQ 空间的通道；不是就先别让它发说说',
+    retry: false,
+  },
+  QZONE_LIMIT: {
+    message: '今天的说说发够了',
+    hint: '「设置」页调「每天最多发几条说说」，或明天再发',
+    retry: false,
+  },
+  QZONE_SEND_FAILED: {
+    message: '说说没发出去',
+    hint: '「连接」页看 QQ 在不在线；还不行去「诊断」页看日志',
+    retry: true,
+  },
 })
 
 /**

@@ -115,6 +115,13 @@ export async function createHostRunner(input = {}) {
     const conversation = String(meta.conversation || 'default')
     // 每次生成都重新解析：面板上换模型/改超时，下一条消息就生效。
     const model = resolveModel(ctx, config) || startupModel
+    // 思考档位：面板没填就整项不传，交给模型自己的默认。
+    // 传空串给宿主会被判成非法值直接报错，所以这里是「有值才带」而不是「空串兜底」。
+    const effortRaw = String((config && config.modelReasoningEffort) || '').trim().toLowerCase()
+    const reasoningEffort = ['off', 'low', 'high', 'max'].includes(effortRaw) ? effortRaw : ''
+    // 这份 model 会一路回传给 usage 记账，所以把实际档位一并带上，面板才分得清
+    // 「这是 flash 的 high」还是「flash 的 max」。
+    const modelTag = { ...model, effort: reasoningEffort }
     const timeoutMs = Math.max(10_000, Number((config.channel && config.channel.turnTimeoutMs) || 0) || 90_000)
     // 800 太小：思考分片也算在 maxTokens 里，长一点的思考会把正文挤没。
     // 线上「一直想，然后没做成」就是 finish 只跑到思考、正文为空。
@@ -131,6 +138,8 @@ export async function createHostRunner(input = {}) {
         const stream = llm.stream({
           provider: model.provider,
           model: model.model,
+          // 不传 = 跟随模型默认档（deepseek 系列默认 high）；传了才改档。
+          ...(reasoningEffort ? { reasoningEffort } : {}),
           sessionId: sessionIdOf(conversation),
           system:
             '你是深蓝鲸，在 QQ 上像真人一样简短自然地说话。只输出最终要发的那句话；' +
@@ -187,7 +196,7 @@ export async function createHostRunner(input = {}) {
     } catch (error) {
       if (/模型调用超时/.test(String(error?.message || ''))) {
         log('[whale] 模型超时，改用一句人话兜底：' + String(error?.message || ''))
-        return { text: fallbackLine, reasoning: '', usage: null, model, degraded: true, error: String(error?.message || error) }
+        return { text: fallbackLine, reasoning: '', usage: null, model: modelTag, degraded: true, error: String(error?.message || error) }
       }
       throw error
     }
@@ -209,15 +218,15 @@ export async function createHostRunner(input = {}) {
         body = cleanReply(retry.text)
         reasoning = [first.reasoning, retry.reasoning].filter(Boolean).join('\n').trim()
         usage = sumUsage(first.usage, retry.usage)
-        if (body) return { text: body, reasoning, usage, model, retried: true }
+        if (body) return { text: body, reasoning, usage, model: modelTag, retried: true }
       } catch (error) {
         log('[whale] 空正文重试失败：' + String(error?.message || error))
       }
     }
     if (!body) {
       log('[whale] 模型两次都只想了没说话，改成兜底句')
-      return { text: fallbackLine, reasoning, usage, model, degraded: true }
+      return { text: fallbackLine, reasoning, usage, model: modelTag, degraded: true }
     }
-    return { text: body, reasoning, usage, model }
+    return { text: body, reasoning, usage, model: modelTag }
   }
 }

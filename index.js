@@ -35,7 +35,7 @@ import { addWant, dropWant, listWants, refuse, resolveWant, wantStats } from './
 import { describeAt, parseReminder, parseWhen } from './life/index.mjs'
 import { Sandbox } from './ability/index.mjs'
 import { approvalText } from './ability/index.mjs'
-import { KIND, SCOPE } from './facts/index.mjs'
+import { KIND, SCOPE, textOf } from './facts/index.mjs'
 import { eventKeyOf, createEventHub } from './app/index.mjs'
 import { listOf } from './view/index.mjs'
 import { assetOf } from './app/index.mjs'
@@ -44,8 +44,8 @@ import { runAction } from './app/index.mjs'
 import { searchWebDetailed, readWeb, configureNet, netStatus } from './ability/index.mjs'
 import { runActivityStep } from './life/index.mjs'
 import { activitySpend } from './life/index.mjs'
-import { createHostRunner, workspaceOf } from './app/index.mjs'
-import { OneBotChannel, NapCatLogin, backfillMissed } from './channel/index.mjs'
+import { createHostRunner, resolveModel, workspaceOf } from './app/index.mjs'
+import { OneBotChannel, NapCatLogin, backfillMissed, requestKind } from './channel/index.mjs'
 import { attachImages, pruneMedia } from './ability/index.mjs'
 import { createTicker } from './base/ticker.mjs'
 import { writeJson } from './base/core.mjs'
@@ -260,29 +260,125 @@ export function apply(ctx) {
   // 待处理的入群邀请/加群申请。QQ 的 flag 很长，给主人一个短编号，
   // 回复「同意加群 01」就能批，不用把 flag 抄一遍。
   const pendingGroupRequests = new Map()
+  const pendingFriendRequests = new Map()
+  // 入站去重：协议端重连或补回时会把同一条消息再推一遍，而 onRaw 以前是裸转发，
+  // 同一条消息就被处理两次 —— 线上 19:41:05「你闭嘴」同毫秒入库两条，
+  // 接着回了两个「好」；19:40:33 也是，同一句回复发了 17 秒内两遍。
+  // 判据只能用 messageId：内容相同不代表重复（人真的会连说两句一样的话）。
+  const seenInbound = new Map()
+  const INBOUND_TTL_MS = 300_000
+  const isRepeatInbound = (raw) => {
+    const mid = String(raw?.payload?.messageId || '')
+    if (!mid) return false
+    const at = Date.now()
+    for (const [key, ts] of seenInbound) {
+      if (at - ts > INBOUND_TTL_MS) seenInbound.delete(key)
+    }
+    const key = `${raw?.conversation || ''}|${mid}`
+    if (seenInbound.has(key)) return true
+    seenInbound.set(key, at)
+    if (seenInbound.size > 2000) {
+      const oldest = seenInbound.keys().next().value
+      if (oldest !== undefined) seenInbound.delete(oldest)
+    }
+    return false
+  }
   let groupRequestSeq = 0
+  let friendRequestSeq = 0
+  const requestFile = path.join(String(runtime.dir || ''), 'pending-requests.json')
+  // 重启后不能把“等人点头”的申请丢了：flag 只在事件里出现一次，
+  // 丢了就只能让主人去 QQ 手动点，正好又回到旧问题。
+  try {
+    const saved = JSON.parse(readFileSync(requestFile, 'utf8'))
+    const now = Date.now()
+    for (const [ref, row] of Object.entries(saved?.groups || {})) {
+      if (now - Number(row.at) <= 10 * 60_000) pendingGroupRequests.set(ref, row)
+    }
+    for (const [ref, row] of Object.entries(saved?.friends || {})) {
+      if (now - Number(row.at) <= 10 * 60_000) pendingFriendRequests.set(ref, row)
+    }
+    groupRequestSeq = Number(saved?.groupSeq) || 0
+    friendRequestSeq = Number(saved?.friendSeq) || 0
+  } catch {}
+  const savePendingRequests = () => {
+    try {
+      writeJson(requestFile, {
+        groups: Object.fromEntries(pendingGroupRequests),
+        friends: Object.fromEntries(pendingFriendRequests),
+        groupSeq: groupRequestSeq,
+        friendSeq: friendRequestSeq,
+      })
+    } catch {}
+  }
+  // 待批请求有效期：通知里写「10 分钟内有效」，定位与清理共用同一口径。
+  const REQUEST_TTL_MS = 10 * 60_000
+  /**
+   * 把主人回的号码解析成待批项的 ref。号码既可能是短编号（01），
+   * 也可能是申请人的 QQ 号 / 群号 —— 通知里直接给号码，主人照着回就行。
+   * 编号是 Map 的 key；号码存在 userId / groupId 里。只认未过期的。
+   */
+  const findRequest = (map, token) => {
+    const key = String(token || '').trim()
+    if (!key) return null
+    const byRef = map.get(key)
+    if (byRef && Date.now() - Number(byRef.at) <= REQUEST_TTL_MS) return key
+    for (const [ref, row] of map) {
+      if (Date.now() - Number(row.at) > REQUEST_TTL_MS) continue
+      if (String(row.userId || '') === key || String(row.groupId || '') === key) return ref
+    }
+    return null
+  }
   const notifyOwnerOfRequest = (raw) => {
     const owner = String(runtime.config.identity?.ownerId || '')
     const req = raw?.payload?.request
     if (!owner || !req) return
-    const isGroup = /group/.test(String(req.subType || ''))
-    const what = isGroup ? `有人申请进群 ${req.groupId ?? ''}` : '有人申请加好友'
-    const comment = String(req.comment || '').trim()
-    const line = `${what}（QQ ${req.userId || '未知'}）${comment ? '。附言：' + comment.slice(0, 80) : '。没有附言'}`
-    if (!isGroup) {
-      void outbound('private', owner, `${line}\n好友申请去 QQ 里点一下。`).catch(() => {})
+    // 分类交给 requestKind：好友申请的 sub_type 是空的，被拉进群的 sub_type 是 invite，
+    // 以前这里拿 /group/ 去试 sub_type，invite 直接被判成好友 ——
+    // 「邀请你加入群」就变成了「有人申请加好友（QQ 主人自己）」，主人看着莫名其妙。
+    const kind = requestKind(req)
+    const comment = String(kind.comment || '').trim()
+    const tail = comment ? '。附言：' + comment.slice(0, 80) : '。没有附言'
+    // 没有 flag 就批不了。别装作收到，也别一声不吭 —— 把「为什么要你去 QQ 点」说清楚。
+    if (!kind.flag) {
+      const what = kind.scope === 'group'
+        ? `有人邀请我进群 ${kind.groupId || ''}（QQ ${kind.userId || '未知'}）`
+        : `有人申请加好友（QQ ${kind.userId || '未知'}）`
+      void outbound('private', owner, `${what}${tail}\n但协议端这次没给凭据（flag），我这边点不了同意，得你在 QQ 里手动点。`).catch(() => {})
+      return
+    }
+    if (kind.scope !== 'group') {
+      friendRequestSeq += 1
+      const ref = String(friendRequestSeq).padStart(2, '0')
+      pendingFriendRequests.set(ref, {
+        flag: kind.flag,
+        userId: kind.userId,
+        at: Date.now(),
+      })
+      savePendingRequests()
+      const uin = kind.userId
+      void outbound('private', owner, `有人申请加好友（QQ ${uin || '未知'}）${tail}\n回复「同意加好友${uin ? ' ' + uin : ''}」或「拒绝加好友${uin ? ' ' + uin : ''}」就行（10 分钟内有效；也可回编号 ${ref}）。`).catch(() => {})
       return
     }
     groupRequestSeq += 1
     const ref = String(groupRequestSeq).padStart(2, '0')
     pendingGroupRequests.set(ref, {
-      flag: String(req.flag || ''),
-      subType: String(req.subType || 'add'),
-      groupId: String(req.groupId || ''),
-      userId: String(req.userId || ''),
+      flag: kind.flag,
+      subType: kind.subType,
+      groupId: kind.groupId,
+      userId: kind.userId,
       at: Date.now(),
+      invite: kind.invite,
     })
-    void outbound('private', owner, `${line}\n回复「同意加群 ${ref}」或「拒绝加群 ${ref}」（10 分钟内有效）。`).catch(() => {})
+    savePendingRequests()
+    const gid = kind.groupId
+    const uin = kind.userId
+    // 两种事说法必须分开：invite 是「拉我进群」（同意 = 我入群），
+    // add 是「别人申请进我在的群」（同意 = 放人进来）。混成一句，主人没法判断该不该点。
+    const line = kind.invite
+      ? `有人邀请我进群 ${gid || ''}（邀请人 QQ ${uin || '未知'}）${tail}`
+      : `有人申请进群 ${gid || ''}（申请人 QQ ${uin || '未知'}）${tail}`
+    const verb = kind.invite ? '入群' : '加群'
+    void outbound('private', owner, `${line}\n回复「同意${verb}${gid ? ' ' + gid : ''}」或「拒绝${verb}${gid ? ' ' + gid : ''}」就行（10 分钟内有效；也可回编号 ${ref}）。`).catch(() => {})
   }
 
   /** 主人在私聊/群里批入群请求；不把 flag 暴露给模型。 */
@@ -290,37 +386,138 @@ export function apply(ctx) {
     if (raw?.kind !== KIND.MESSAGE) return false
     const owner = String(runtime.config.identity?.ownerId || '')
     if (!owner || String(raw.from || '') !== owner) return false
-    const text = String(raw.payload?.text || '').trim()
-    const match = text.match(/^(同意|拒绝)\s*加群(?:\s*(\d{1,3}))?$/)
+    const text = textOf(raw)
+    const match = text.match(/^(同意|拒绝)(?:\s*(?:加群|入群|群申请|申请))?(?:\s*(\d+))?$/)
     if (!match) return false
     const approve = match[1] === '同意'
-    let ref = match[2] || ''
-    if (!ref) {
-      // 没写编号就取最近一条未过期的请求
-      const latest = [...pendingGroupRequests.entries()]
-        .filter(([, row]) => Date.now() - row.at <= 10 * 60_000)
-        .sort((a, b) => b[1].at - a[1].at)[0]
-      ref = latest?.[0] || ''
-    }
-    // 过期的清掉
+    // 先清过期，再定位：号码既可能是编号，也可能是群号 / 申请人 QQ。
     for (const [key, row] of pendingGroupRequests) {
-      if (Date.now() - row.at > 10 * 60_000) pendingGroupRequests.delete(key)
+      if (Date.now() - Number(row.at) > REQUEST_TTL_MS) pendingGroupRequests.delete(key)
+    }
+    let ref = findRequest(pendingGroupRequests, match[2])
+    if (!ref && !match[2]) {
+      // 只有完全没写号码才取最近一条。写了号码没匹配上，不能兜底 ——
+      // 否则「同意 <群申请人的QQ>」会被误批到另一条无关的群申请上。
+      const latest = [...pendingGroupRequests.entries()]
+        .sort((a, b) => Number(b[1].at) - Number(a[1].at))[0]
+      ref = latest?.[0] || ''
     }
     const pending = pendingGroupRequests.get(ref)
     if (!pending) {
-      await outbound('private', owner, '没有这个入群请求，可能已经过期或被处理了。').catch(() => {})
-      return true
+      return false
     }
     try {
       if (typeof channel.setGroupRequest !== 'function') throw new Error('协议端没接 set_group_add_request')
       await channel.setGroupRequest(pending.flag, approve, pending.subType)
       pendingGroupRequests.delete(ref)
+      savePendingRequests()
       const word = approve ? '同意了' : '拒绝了'
-      await outbound('private', owner, `已${word}加群请求 ${ref}（群 ${pending.groupId}，QQ ${pending.userId}）。`).catch(() => {})
+      const what = pending.invite
+        ? `入群邀请 ${ref}（群 ${pending.groupId}，邀请人 QQ ${pending.userId}）`
+        : `加群请求 ${ref}（群 ${pending.groupId}，申请人 QQ ${pending.userId}）`
+      await outbound('private', owner, `已${word}${what}。`).catch(() => {})
     } catch (error) {
       await outbound('private', owner, `处理加群请求失败：${String(error?.message || error).slice(0, 100)}`).catch(() => {})
     }
     return true
+  }
+
+  /** 主人在私聊/群里批好友申请；同样只给短编号，不暴露 flag。 */
+  const takeFriendRequestReply = async (raw) => {
+    if (raw?.kind !== KIND.MESSAGE) return false
+    const owner = String(runtime.config.identity?.ownerId || '')
+    if (!owner || String(raw.from || '') !== owner) return false
+    const text = textOf(raw)
+    const match = text.match(/^(同意|拒绝)(?:\s*(?:加好友|好友申请|好友|申请))?(?:\s*(\d+))?$/)
+    if (!match) return false
+    const approve = match[1] === '同意'
+    // 先清过期，再定位：号码既可能是编号，也可能是申请人的 QQ 号。
+    for (const [key, row] of pendingFriendRequests) {
+      if (Date.now() - Number(row.at) > REQUEST_TTL_MS) pendingFriendRequests.delete(key)
+    }
+    let ref = findRequest(pendingFriendRequests, match[2])
+    if (!ref && !match[2]) {
+      // 同上：写了号码没匹配上就不兜底，免得误批无关的好友申请。
+      const latest = [...pendingFriendRequests.entries()]
+        .sort((a, b) => Number(b[1].at) - Number(a[1].at))[0]
+      ref = latest?.[0] || ''
+    }
+    const pending = pendingFriendRequests.get(ref)
+    if (!pending) {
+      // 没找到就交回上层，可能是“同意申请”指向群请求。
+      return false
+    }
+    try {
+      if (typeof channel.setFriendRequest !== 'function') throw new Error('协议端没接 set_friend_add_request')
+      await channel.setFriendRequest(pending.flag, approve)
+      pendingFriendRequests.delete(ref)
+      savePendingRequests()
+      const word = approve ? '同意了' : '拒绝了'
+      await outbound('private', owner, `已${word}好友申请 ${ref}（QQ ${pending.userId}）。`).catch(() => {})
+    } catch (error) {
+      await outbound('private', owner, `处理好友申请失败：${String(error?.message || error).slice(0, 100)}`).catch(() => {})
+    }
+    return true
+  }
+
+  /**
+   * 审批能力对工具层开放：面板上「批好友/群申请」是一张卡，
+   * 但 flag 只留在这一层，工具拿不到，只能按编号 / QQ 号 / 群号定位。
+   * 这样「同意」只有一个入口，好友和群不用分成两个技能。
+   */
+  runtime.pendingRequests = () => {
+    const now = Date.now()
+    const rows = []
+    for (const [ref, row] of pendingFriendRequests) {
+      if (now - Number(row.at) > REQUEST_TTL_MS) continue
+      rows.push({ kind: 'friend', ref, qq: String(row.userId || ''), at: Number(row.at) || 0 })
+    }
+    for (const [ref, row] of pendingGroupRequests) {
+      if (now - Number(row.at) > REQUEST_TTL_MS) continue
+      rows.push({ kind: 'group', ref, groupId: String(row.groupId || ''), qq: String(row.userId || ''), at: Number(row.at) || 0 })
+    }
+    return rows.sort((a, b) => b.at - a.at)
+  }
+
+  runtime.approveRequest = async ({ kind = '', ref = '', approve = true } = {}) => {
+    // 定位口径与主人手回「同意 XX」完全一致：先清过期，再按编号 / 号码找；
+    // 没给号码才取最近一条。写了号码没匹配上不兜底，免得误批无关申请。
+    const pick = (map, token) => {
+      for (const [key, row] of map) {
+        if (Date.now() - Number(row.at) > REQUEST_TTL_MS) map.delete(key)
+      }
+      if (token) return findRequest(map, token)
+      const latest = [...map.entries()].sort((a, b) => Number(b[1].at) - Number(a[1].at))[0]
+      return latest?.[0] || ''
+    }
+    const order = kind === 'friend' ? ['friend'] : kind === 'group' ? ['group'] : ['friend', 'group']
+    for (const one of order) {
+      const map = one === 'friend' ? pendingFriendRequests : pendingGroupRequests
+      const key = pick(map, ref)
+      if (!key) continue
+      const pending = map.get(key)
+      try {
+        if (one === 'friend') {
+          if (typeof channel.setFriendRequest !== 'function') throw new Error('协议端没接 set_friend_add_request')
+          await channel.setFriendRequest(pending.flag, approve)
+        } else {
+          if (typeof channel.setGroupRequest !== 'function') throw new Error('协议端没接 set_group_add_request')
+          await channel.setGroupRequest(pending.flag, approve, pending.subType)
+        }
+        map.delete(key)
+        savePendingRequests()
+        const word = approve ? '同意了' : '拒绝了'
+        const what = one === 'friend'
+          ? `好友申请 ${key}（QQ ${pending.userId}）`
+          : pending.invite
+            ? `入群邀请 ${key}（群 ${pending.groupId}，邀请人 QQ ${pending.userId}）`
+            : `加群请求 ${key}（群 ${pending.groupId}，QQ ${pending.userId}）`
+        return { ok: true, text: `已${word}${what}` }
+      } catch (error) {
+        return { ok: false, error: `处理${one === 'friend' ? '好友' : '加群'}申请失败：${String(error?.message || error).slice(0, 100)}` }
+      }
+    }
+    return { ok: false, error: ref ? `没有找到待批的申请：${ref}` : '现在没有待批的好友 / 入群申请' }
   }
 
   /**
@@ -543,14 +740,27 @@ export function apply(ctx) {
     const attachments = ctx.get('attachments')
     const llm = ctx.get('llm')
     if (!agents || !attachments || !llm) return { ok: false, error: '宿主没有 agents/attachments/llm' }
+    // 看图必须用「生成时实际用的那个模型」，不能只看宿主对话页手选的那个：
+    // 两边可能不是同一个（宿主选了只吃文本的 deepseek-v4-pro，而插件配置锁在 flash），
+    // 那样这里会拿「当前模型不支持图片」直接失败 —— 运行时有能看图的模型却看不了，
+    // 用户看到的就是「图我这边没加载出来」。所以按「配置的模型 → 宿主选的模型」依次试。
+    const configured = resolveModel(ctx, runtime?.config || {}) || null
     const selection = ctx.get('agentDefaultModel')?.currentSelection?.() || {}
-    const provider = String(selection.provider || '')
-    const model = String(selection.model || '')
-    if (!provider || !model) return { ok: false, error: '没有当前模型' }
-    const info = await llm.resolveModelInfo(provider, model)
-    if (!Array.isArray(info?.inputModalities) || !info.inputModalities.includes('image')) {
-      return { ok: false, error: '当前模型不支持图片：' + model }
+    const candidates = []
+    if (configured?.provider && configured?.model) candidates.push({ provider: String(configured.provider), model: String(configured.model) })
+    if (selection.provider && selection.model) candidates.push({ provider: String(selection.provider), model: String(selection.model) })
+    let picked = null
+    for (const one of candidates) {
+      try {
+        const info = await llm.resolveModelInfo(one.provider, one.model)
+        if (Array.isArray(info?.inputModalities) && info.inputModalities.includes('image')) { picked = one; break }
+      } catch {}
     }
+    if (!picked) {
+      return { ok: false, error: '没有能看图的模型：' + (candidates.map((one) => one.model).join(' / ') || '未选模型') }
+    }
+    const provider = picked.provider
+    const model = picked.model
     const ext = String(file).split('.').pop().toLowerCase()
     const mediaType = ext === 'png' ? 'image/png' : ext === 'gif' ? 'image/gif' : ext === 'webp' ? 'image/webp' : 'image/jpeg'
     const ref = await attachments.saveImage({ data: readFileSync(file), mediaType })
@@ -568,9 +778,13 @@ export function apply(ctx) {
         ],
         source: { kind: 'user' },
       })
+      // 看图超时：不能给 45 秒（当初一条消息带引用图+转发图，串行叠加拖到 112 秒），
+      // 但 12 秒也压得过头。实测一张带大量文字的 X 帖子截图（220KB）识别要 11.7 秒 ——
+      // 差 0.3 秒就超时，网络稍慢或图再大一点就必然失败，表现就是「图我这边没加载出来」。
+      // 现在图片之间是并发（见调用方），所以放宽到 25 秒，两张同时看也还是 25 秒上限。
       await Promise.race([
         agent.whenIdle(),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('看图超时')), 45000)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('看图超时')), 25_000)),
       ])
       const events = typeof session.snapshotEvents === 'function' ? session.snapshotEvents(firstSeq) : []
       let text = ''
@@ -675,8 +889,10 @@ export function apply(ctx) {
       const scene = { morning: '现在是早上，说一句带早安意味的', night: '现在是深夜，说一句轻一点、别吵人的', care: '说一句关心主人身体或心情的', general: '随口说一句' }[cfg.scene] || '随口说一句'
       const soulBase = String(runtime.personaText?.() || '').trim()
       const soulExtra = String(runtime.config.persona?.persona || '').trim()
-      const soul = [soulBase, soulExtra ? `主人写的人设补充（冲突时以这段为准）：\n${soulExtra}` : '']
-        .filter(Boolean).join('\n\n').slice(0, 1200)
+      const soul = [
+        soulExtra ? `主人写的人设正文（优先于灵魂文件）：\n${soulExtra}` : '',
+        soulBase ? `灵魂文件背景（只在不冲突时参考）：\n${soulBase}` : '',
+      ].filter(Boolean).join('\n\n').slice(0, 1200)
       const interests = (Array.isArray(runtime.config.group?.interests) ? runtime.config.group.interests : [])
         .map((one) => String(one || '').trim()).filter(Boolean).slice(0, 12).join('、')
       let recentActivities = []
@@ -821,6 +1037,11 @@ export function apply(ctx) {
   let offlineSince = 0
   let lastWatchdogAt = 0
   let watchdogRecovering = false
+  // 跳过原因的留痕节流：同一原因/阶段只记一次，之后每 10 分钟补一条心跳。
+  // 不做节流的话，账号一直等扫码时这条每分钟写一次（实测一天 657 条、占审计 45%），
+  // 真正的异常会被它淹掉。
+  let skipKey = ''
+  let skipLoggedAt = 0
   const watchdogTimer = ticker.every(60_000, 'watchdog', async () => {
     try {
       // 群名缓存顺手续一下（30 分钟节流，不额外发请求）。
@@ -837,6 +1058,9 @@ export function apply(ctx) {
       if (channel.state() === 'online') {
         offlineSince = 0
         watchdogRecovering = false
+        // 恢复正常就把节流状态清掉：下一次掉线要能立刻留下第一条证据。
+        skipKey = ''
+        skipLoggedAt = 0
         return
       }
       if (!offlineSince) offlineSince = justWoke ? previousTick : now
@@ -881,18 +1105,80 @@ export function apply(ctx) {
         log('[whale] 看门狗：' + result.error)
       } else if (result?.skipped) {
         // 等扫码/限流这类「没重启」也要留痕，否则面板上只剩一直被跳过。
-        runtime.log('watchdog_skip', {
-          downMs,
-          skipped: result.skipped,
-          phase: result.phase || '',
-          waitingMs: result.waitingMs || 0,
-        })
+        // 但同一原因的重复留痕没有新信息 —— 按「原因变了 或 每 10 分钟」记一条，
+        // 既保留证据链，又不把审计页刷满。
+        const key = String(result.skipped) + '|' + String(result.phase || '')
+        if (key !== skipKey || now - skipLoggedAt >= 10 * 60_000) {
+          skipKey = key
+          skipLoggedAt = now
+          runtime.log('watchdog_skip', {
+            downMs,
+            skipped: result.skipped,
+            phase: result.phase || '',
+            waitingMs: result.waitingMs || 0,
+          })
+        }
       }
     } catch (error) {
       log('[whale] 看门狗失败：' + String(error?.message || error))
     }
   })
   watchdogTimer.unref?.()
+
+  // 历史记录按天清：审计 / 事件 / 行为 / 思维链四份同构日志，留 config.log.keepDays 天。
+  //
+  // 为什么不是「定时到 0:05 触发一次」：笔记本睡眠时定时器会被睡过去，醒来已经是
+  // 第二天中午，那一晚的清理就永远漏了。改成每小时看一眼「是不是换天了」，
+  // 跨天后的第一个整点补跑；同一天只跑一次，跑完记在内存里。
+  // 启动后 1 分钟也探一次：进程半夜重启过的话，不能等到下一个整点才清。
+  let lastTrimDay = ''
+  const trimJournals = (why) => {
+    const keepDays = Math.max(1, Number(runtime.config.log?.keepDays) || 7)
+    for (const [name, journal] of [
+      ['events', runtime.events],
+      ['behaviors', runtime.behaviors],
+      ['audit', runtime.audit],
+      ['cot', runtime.cot],
+    ]) {
+      const result = journal?.compact?.({ keepDays })
+      if (!result) continue
+      // 只有真删了东西才记账，否则每天多四条「什么都没清」的噪音
+      if (result.dropped || result.removed.length) {
+        runtime.log('journal_trim', {
+          journal: name,
+          keepDays,
+          dropped: result.dropped,
+          files: result.removed.length,
+          why,
+        })
+      }
+    }
+  }
+  let logTrimTimer = null
+  const runTrimIfNewDay = (why) => {
+    const day = new Date().toDateString()
+    if (day === lastTrimDay) return
+    lastTrimDay = day
+    trimJournals(why)
+  }
+  try {
+    logTrimTimer = ticker.every(60 * 60_000, 'journal-trim', () => {
+      try {
+        runTrimIfNewDay('daily')
+      } catch (error) {
+        log('[whale] 清旧日志失败：' + String(error?.message || error))
+      }
+    })
+    logTrimTimer.unref?.()
+  } catch {}
+  const logTrimBoot = setTimeout(() => {
+    try {
+      runTrimIfNewDay('boot')
+    } catch (error) {
+      log('[whale] 清旧日志失败：' + String(error?.message || error))
+    }
+  }, 60_000)
+  logTrimBoot.unref?.()
 
 
 
@@ -1008,7 +1294,11 @@ export function apply(ctx) {
       } catch (error) {
         log('[whale] 通道重连失败：' + String(error?.message || error))
       }
-      if (hit('channel.enabled') && runtime.config.channel?.enabled === true) {
+      // 换号 / 改地址 / 换令牌：NapCat 那边是按号存的配置，也得跟着改，
+      // 否则新号的 onebot11_<QQ>.json 里没有服务端，3001 没人听，
+      // 面板就一直停在「登录成功，等通道连上」。ensure() 里会先补配置再按需重启。
+      const napcatTouched = ['channel.enabled', 'channel.selfId', 'channel.wsUrl', 'channel.token'].some(hit)
+      if (napcatTouched && runtime.config.channel?.enabled === true) {
         napcat.ensure({ reason: 'manual' }).catch((error) => log('[whale] 启动协议端失败：' + String(error?.message || error)))
       }
     }
@@ -1283,8 +1573,10 @@ export function apply(ctx) {
       const selfName = String(runtime.config.persona?.name || '深蓝鲸')
       const soulBase = String(runtime.personaText?.() || '').trim()
       const soulExtra = String(runtime.config.persona?.persona || '').trim()
-      const soul = [soulBase, soulExtra ? `主人写的人设补充（冲突时以这段为准）：\n${soulExtra}` : '']
-        .filter(Boolean).join('\n\n').slice(0, 1200)
+      const soul = [
+        soulExtra ? `主人写的人设正文（优先于灵魂文件）：\n${soulExtra}` : '',
+        soulBase ? `灵魂文件背景（只在不冲突时参考）：\n${soulBase}` : '',
+      ].filter(Boolean).join('\n\n').slice(0, 1200)
       const interests = (Array.isArray(runtime.config.group?.interests) ? runtime.config.group.interests : [])
         .map((one) => String(one || '').trim()).filter(Boolean).slice(0, 12).join('、')
       let acts = []
@@ -1473,6 +1765,13 @@ export function apply(ctx) {
       return true
     }
     channel.onRaw = (raw) => {
+      // 重复投递的同一个 messageId 直接丢，越早越好：连图片落盘都不该再跑一遍。
+      // 放在这里而不是 turn 里，是因为「同意申请 / 删好友」这些分支也在 turn 之前，
+      // 重复一次就会执行两遍（删两次好友、发两条提醒）。
+      if (isRepeatInbound(raw)) {
+        log('[whale] 同一条消息重复投递，跳过：' + String(raw?.payload?.messageId || ''))
+        return
+      }
       // 图片本体先落盘再进流程：事件里只有会过期的 url 和协议端的临时文件名，
       // 不落盘就等于「收到过、但永远拿不到」。这里不 await（下载十几秒也不能卡住消息），
       // 承诺挂在 pic 上，谁真需要字节谁 await。
@@ -1491,9 +1790,37 @@ export function apply(ctx) {
       // 主人在私聊里回「同意 / 拒绝 理由」= 对一条待确认请求的决定，不是聊天。
       // 入群请求回复也拦在 turn 之前：flag 只在 index 里，不能交给模型拼。
       const ownerId = String(runtime.config.identity?.ownerId || '')
-      if (raw?.kind === KIND.MESSAGE && ownerId && String(raw.from || '') === ownerId
-        && /^(?:同意|拒绝)\s*加群/.test(String(raw.payload?.text || '').trim())) {
-        void takeGroupRequestReply(raw)
+      const requestReply = textOf(raw)
+      // 号码既可能是短编号，也可能是 QQ 号/群号（5+ 位），只认「同意/拒绝 + 数字」的形状，
+      // 具体按编号还是号码定位交给 findRequest。
+      const bareConsent = /^(?:同意|拒绝)(?:\s*\d+)?$/.test(requestReply)
+        && (pendingFriendRequests.size > 0 || pendingGroupRequests.size > 0)
+      const friendReply = /^(?:同意|拒绝)\s*(?:加好友|好友申请|好友|申请)(?:\s*\d+)?$/.test(requestReply) || bareConsent
+      const groupReply = /^(?:同意|拒绝)\s*(?:加群|入群|群申请|申请)(?:\s*\d+)?$/.test(requestReply) || bareConsent
+      if (raw?.kind === KIND.MESSAGE && ownerId && String(raw.from || '') === ownerId && (friendReply || groupReply)) {
+        void (async () => {
+          // “同意申请”没有类型时先找好友，再找群；显式“加好友/加群”只走对应类型。
+          let handled = false
+          if (friendReply) handled = await takeFriendRequestReply(raw)
+          if (!handled && groupReply) handled = await takeGroupRequestReply(raw)
+          if (!handled) {
+            await outbound('private', ownerId, '没有待处理的好友/群申请，可能已经过期、已被处理，或重启前没保存下来。').catch(() => {})
+          }
+        })()
+        return
+      }
+      // 主人明确说删哪个 QQ 才删好友；不靠模型猜。
+      const deleteFriend = requestReply.match(/^(?:删除|删掉|删)\s*好友\s*(\d{5,})$/i)
+      if (raw?.kind === KIND.MESSAGE && ownerId && String(raw.from || '') === ownerId && deleteFriend) {
+        void (async () => {
+          try {
+            if (typeof channel.deleteFriend !== 'function') throw new Error('协议端没接 delete_friend')
+            await channel.deleteFriend(deleteFriend[1])
+            await outbound('private', ownerId, `已删除好友 ${deleteFriend[1]}`).catch(() => {})
+          } catch (error) {
+            await outbound('private', ownerId, `删除好友失败：${String(error?.message || error).slice(0, 100)}`).catch(() => {})
+          }
+        })()
         return
       }
       // 必须拦在 turn 之前：它要解开一个正在 await 的 Promise，晚一步就只剩超时。
@@ -1528,6 +1855,8 @@ export function apply(ctx) {
       return () => {
         try {
           if (bootTimer) clearTimeout(bootTimer)
+          if (logTrimBoot) clearTimeout(logTrimBoot)
+          if (logTrimTimer) clearInterval(logTrimTimer)
           clearInterval(reminderTimer)
           clearInterval(proactiveTimer)
           clearInterval(digestTimer)
@@ -1800,7 +2129,7 @@ export function apply(ctx) {
                     self: hit.from === 'self',
                     type: String(hit.type || 'message'),
                     text: String(hit.text || ''),
-                    images: Array.isArray(hit.payload?.images) ? hit.payload.images.length : 0,
+                    images: Array.isArray(hit.images) ? hit.images.length : 0,
                     replyId: String(hit.replyId || ''),
                     replySummary: String(hit.replySummary || ''),
                   },
@@ -1812,7 +2141,7 @@ export function apply(ctx) {
                 sendJson(res, 200, failure('MESSAGE_OFFLINE'))
                 return
               }
-              const remote = await channel.getMessage(id)
+              const remote = await channel.getMessage(id, { conversation })
               if (!remote || remote.ok !== true || (!String(remote.text || '').trim() && !(remote.images || []).length)) {
                 sendJson(res, 200, failure('MESSAGE_GONE'))
                 return

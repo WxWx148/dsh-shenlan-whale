@@ -17,20 +17,21 @@ import { RULE_GROUPS } from '../lib/rules.mjs'
 
 /**
  * 每个区域挂哪些模块卡。
- * 这里手写一遍是刻意的：它同时充当「预期清单」—— 真实模块由 panel-view 现算，
- * 两边对不上时，单元测试会先红，不会等到文档过期才发现。
+ * 这里手写一遍是刻意的：它同时充当「预期清单」—— 真实模块由 panel-view 现算。
+ *
+ * 键必须是 REGIONS 的当前 id。旧清单用的是十区域时代的 id（connection/memory/
+ * skills/evolve/usage/rules），区域合并后这些键再也匹配不上，导致心智/能力/连接
+ * 三个区域的模块卡列空白。按 taxonomy.mjs 的合并判据重新归位：
+ *   usage → overview，memory + evolve → mind，skills + rules → ability，connection → channel。
  */
 const MODULES = {
-  overview: ['usage.today', 'talk.qq', 'skills.all', 'process.audit', 'rules.all', 'status.all'],
-  connection: ['connection.status', 'connection.qr', 'connection.groups', 'settings.channel'],
+  overview: ['usage.today', 'usage.price', 'talk.qq', 'skills.all', 'status.all'],
   talk: ['talk.local', 'talk.qq'],
-  memory: ['memory.all', 'memory.facts', 'memory.people', 'memory.groups', 'memory.self'],
-  skills: SKILL_GROUPS.map((group) => `skills.${group.id}`),
-  evolve: ['evolve.weights', 'evolve.history', 'evolve.policy'],
-  usage: ['usage.today', 'usage.price'],
-  process: ['process.sandbox', 'process.audit', 'process.cot', 'process.activity', 'process.vision'],
-  rules: ['rules.all', ...RULE_GROUPS.map((group) => `rules.${group.id}`), 'rules.gaps'],
+  mind: ['memory.all', 'memory.facts', 'memory.people', 'memory.groups', 'memory.self', 'evolve.weights', 'evolve.history', 'evolve.policy'],
+  ability: [...SKILL_GROUPS.map((group) => `skills.${group.id}`), 'rules.all', ...RULE_GROUPS.map((group) => `rules.${group.id}`), 'rules.gaps'],
+  channel: ['connection.status', 'connection.qr', 'connection.groups', 'settings.channel'],
   settings: PANEL_GROUPS.filter((group) => group.id !== 'status').map((group) => `settings.${group.id}`),
+  process: ['process.sandbox', 'process.audit', 'process.cot', 'process.activity', 'process.vision'],
 }
 
 const lines = []
@@ -48,7 +49,7 @@ for (const domain of DOMAINS) {
 }
 
 push('')
-push('## 十个区域')
+push(`## ${REGIONS.length} 个区域`)
 push('')
 push('| 区域 | 回答什么问题 | 域 | 模块卡（点进去看什么） |')
 push('|---|---|---|---|')

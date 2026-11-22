@@ -12,6 +12,15 @@ import path from 'node:path'
 
 const EMPTY = { facts: [], people: {}, groups: {}, self: [], updatedAt: 0 }
 
+/**
+ * 身份认知是心智层的一部分，不是角色扮演的临时规则：
+ * 每次开口前先分清“我是谁、在什么场景、此刻实际知道什么”。
+ * 它不写进 memory.json，避免被用户当成可编辑记忆；由 digest 每轮带出。
+ */
+export const IDENTITY_COGNITION = Object.freeze({
+  rule: '身份认知：先分清我是谁、在什么场景、此刻知道什么、不知道什么。对方刚说的、我记得的、我刚查到的、我猜的，分开算；不把后台记忆、日志、配置当成当前对话里发生过的事，也不替对方补他没说过的信息。',
+})
+
 /** 会往记忆里写东西的公开方法。关掉「长期记忆」时统一挡在这儿 */
 const MEMORY_WRITES = Object.freeze([
   'rememberFact', 'forgetFact', 'clearFacts',
@@ -444,6 +453,7 @@ export class WhaleMemory {
       network: network.slice(0, 12),
       related,
       self: this.selfNotes(),
+      identity: IDENTITY_COGNITION.rule,
       person: person ? { ...person, notes: [...(person.notes || [])].slice(-6) } : null,
       group: options.groupId ? this.group(options.groupId) : null,
     }

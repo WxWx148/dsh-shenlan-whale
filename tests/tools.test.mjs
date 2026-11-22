@@ -79,7 +79,7 @@ await check('工具表：只有真能跑的才在里面', () => {
     'time', 'calc', 'web_search', 'web_fetch', 'digest', 'exec_sandbox', 'self_tune', 'voice_to_text',
     'image_read', 'file_read', 'code_list', 'code_read', 'code_search', 'code_write', 'code_restore',
     'run_command', 'remind', 'set_reminder', 'memory_search', 'people_lookup', 'thread_summary',
-    'send_sticker', 'list_stickers', 'save_sticker', 'send_face', 'leave_group', 'qzone_post', 'at_person', 'read_forward_more', 'withdraw_message',
+    'send_sticker', 'list_stickers', 'save_sticker', 'send_face', 'leave_group', 'delete_friend', 'approve_request', 'qzone_post', 'at_person', 'read_forward_more', 'withdraw_message',
     'recall', 'remember_fact', 'remember_self', 'revise_self', 'forget_self',
     'read_persona', 'revise_persona', 'absorb_habit', 'persona_versions', 'rollback_persona',
     'remember_person',
