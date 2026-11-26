@@ -171,6 +171,18 @@ await check('配置热更新：改了名字与夜间窗口，立刻生效但不�
   assert.ok(!has(event, TAG.FIRST_TODAY), '同一天的第一条状态不能因改配置而重置')
 })
 
+await check('续聊窗口按人：A 热着不代表 B 的话也是接话', () => {
+  // 面板写的是「同一个人接着说的窗口」。以前 isActive 只吃会话，
+  // 一个群 3 分钟内所有人的消息都带 follow_up —— 这是「乱接话」的主因之一。
+  const hot = tagger({ isActive: (conversation, who) => who === '20002' })
+  const mine = hot.tag({ ...base, scope: SCOPE.GROUP, from: '20002', text: '然后呢' })
+  assert.ok(has(mine, TAG.FOLLOW_UP), '窗口里的人接着说，算续聊')
+  const other = hot.tag({ ...base, scope: SCOPE.GROUP, from: '20003', text: '今天降温了' })
+  assert.ok(!has(other, TAG.FOLLOW_UP), '别人的话不能因为 A 的窗口变成续聊')
+  const called = hot.tag({ ...base, scope: SCOPE.GROUP, from: '20003', text: '在吗' })
+  assert.ok(!has(called, TAG.CALLED), '呼唤也按人：别人在群里说「在吗」不该当成叫它')
+})
+
 console.log(`\n${failed.length ? '✗' : '✓'} 事件打标用例：${passed} 项通过`)
 if (failed.length) {
   for (const item of failed) console.log(`  ${item.name}: ${item.err?.message ?? item.err}`)

@@ -18,6 +18,9 @@ _archive/
 .tmp-*/
 *.jsonl
 
+# 私人一次性脚本（含真实群成员数据，不进仓库）
+scripts/seed-impressions.mjs
+
 # 系统与编辑器
 .DS_Store
 Thumbs.db

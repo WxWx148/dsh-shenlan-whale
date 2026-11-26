@@ -158,6 +158,22 @@ await check('没拿到数字的活动条目标「没拿到 token 数」，不写
   assert.equal(body.aside, '没拿到 token 数')
 })
 
+await check('写本子会出现在自主活动里：标签是「写本子」，内容是写的那段', async () => {
+  // 用户口径：「写的内容要在自主活动中体现」。本子本身是自主活动的产物，
+  // 只写文件不记活动的话，面板上完全看不出他今天写了什么。
+  const { dir, runtime } = fresh()
+  const tools = createTools({ runtime, dir })
+  const wrote = await tools.call('write_notebook', { title: '夜里想的', text: '先把能做的做完，再谈远的。' })
+  assert.equal(wrote.ok, true)
+  assert.equal(existsSync(wrote.data.file), true, '文件要真落盘，不能只记一条活动')
+
+  const detail = detailView({ runtime, at: Date.now(), id: 'process.activity' })
+  const body = detail.rows.find((one) => one.id !== 'activity-usage')
+  assert.equal(body.meta, '写本子', `别把英文 kind 直接摆到界面上，实际：${body.meta}`)
+  assert.match(body.desc, /先把能做的做完/, '写的内容要带出来')
+  assert.match(body.desc, /夜里想的/, '标题也要带出来')
+})
+
 await check('概览卡上的自主活动数字来自独立账本，不是从思维链里数的', () => {
   const { runtime } = fresh()
   activitySpend(runtime, { usage: { input: 300, output: 40 } }, { kind: 'proactive' })

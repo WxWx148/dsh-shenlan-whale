@@ -27,7 +27,7 @@ export const DEFAULTS = Object.freeze({
   // 早先这里是 maxReplyChars（每条最多几个字），面板上写着「超过就断开」，
   // 实际上那个旋钮一直空转（键名对不上），而且它本身就把人话变成了节拍器。
   // 现在没有字数上限：他想说多长说多长。
-  persona: Object.freeze({ name: '深蓝', persona: '', verbosity: 'normal', maxParts: 3 }),
+  persona: Object.freeze({ name: '深蓝', persona: '', enabled: true, verbosity: 'normal', maxParts: 3 }),
   identity: Object.freeze({ ownerName: '主人', ownerId: '' }),
 
   // 模型：两个键都留空 = 跟随宿主当前对话所用的模型。

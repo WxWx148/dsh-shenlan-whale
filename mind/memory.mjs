@@ -26,6 +26,7 @@ const MEMORY_WRITES = Object.freeze([
   'rememberFact', 'forgetFact', 'clearFacts',
   'rememberGroup', 'rememberPerson', 'forgetGroup', 'forgetPerson',
   'rememberSelf', 'forgetSelf', 'updateSelf', 'updateFact', 'updatePerson', 'updateGroup',
+  'revisePerson',
 ])
 
 function normalize(text) {
@@ -351,6 +352,56 @@ export class WhaleMemory {
     return this.data.people[String(uin || '')] || null
   }
 
+  /**
+   * 一个人的档案卡：提示词和工具共用同一套字段。
+   *
+   * 为什么不让调用方各自去读 person 再挑字段：`notes` 会一直长到 20 条，
+   * 提示词只该带最近几条，面板却需要总数 —— 两处各写一遍 `slice(-N)`，
+   * 迟早出现「提示词里是旧的、工具里是新的」。
+   */
+  personCard(uin, options = {}) {
+    const person = this.person(uin)
+    if (!person) return null
+    const limit = Math.max(1, Math.min(12, Number(options.notes) || 6))
+    const notes = Array.isArray(person.notes) ? person.notes : []
+    return {
+      uin: String(person.uin || uin || ''),
+      name: String(person.name || ''),
+      impression: String(person.impression || ''),
+      notes: notes.slice(-limit),
+      noteCount: notes.length,
+      lastAt: Number(person.lastAt) || 0,
+    }
+  }
+
+  /**
+   * 按 QQ 号或名字找人。
+   *
+   * 顺序是「号 → 全名 → 包含」：号是唯一的，先认；全名允许重名，
+   * 一次命中多个时**不替调用方挑一个** —— 叫错人比查不到更糟。
+   */
+  resolvePerson(key) {
+    const raw = String(key || '').trim()
+    if (!raw) return []
+    const people = Object.values(this.data.people || {})
+    const byUin = people.filter((item) => String(item.uin || '') === raw)
+    if (byUin.length) return byUin
+    const exact = people.filter((item) => String(item.name || '').trim() === raw)
+    if (exact.length) return exact
+    return people.filter((item) => String(item.name || '').includes(raw))
+  }
+
+  /** QQ → 名字。拼提示词时把 `@179…` 还原成人名，不落盘、不参与判断。 */
+  names() {
+    const out = {}
+    for (const item of Object.values(this.data.people || {})) {
+      const uin = String(item.uin || '')
+      const name = String(item.name || '').trim()
+      if (uin && name) out[uin] = name
+    }
+    return out
+  }
+
   group(groupId) {
     return this.data.groups[String(groupId || '')] || null
   }
@@ -391,7 +442,7 @@ export class WhaleMemory {
   digest(options = {}) {
     // 关着就返回一份空快照。已有记忆不删 —— 重新打开还要能接着用。
     if (this.enabled === false) {
-      return { facts: [], summary: '', network: [], related: [], self: [], person: null, group: null }
+      return { facts: [], summary: '', network: [], related: [], self: [], person: null, people: [], group: null }
     }
     const query = normalize(options.query)
     const now = Number(options.at) || this.now()
@@ -447,6 +498,19 @@ export class WhaleMemory {
       .slice(0, 3)
       .map((row) => row.item)
     const person = options.forUser ? this.person(options.forUser) : null
+    // 同一条消息里被 @ 的人也要带档案：模型得知道「@ 的那个 123 是谁」。
+    // 只取真的有档案的；档案里没有的人由 turn 侧按 QQ 列出来，
+    // 不在这里编一个名字 —— 名字猜错比没有名字更麻烦。
+    const involved = []
+    const seenInvolved = new Set()
+    const wanted = [options.forUser, ...(Array.isArray(options.others) ? options.others : [])]
+    for (const uin of wanted) {
+      const id = String(uin || '').trim()
+      if (!id || seenInvolved.has(id)) continue
+      seenInvolved.add(id)
+      const card = this.personCard(id, { notes: 6 })
+      if (card) involved.push(card)
+    }
     return {
       facts: picked,
       summary: Array.isArray(this.data.summaries) && this.data.summaries.length ? this.data.summaries[this.data.summaries.length - 1].text : '',
@@ -455,6 +519,7 @@ export class WhaleMemory {
       self: this.selfNotes(),
       identity: IDENTITY_COGNITION.rule,
       person: person ? { ...person, notes: [...(person.notes || [])].slice(-6) } : null,
+      people: involved,
       group: options.groupId ? this.group(options.groupId) : null,
     }
   }
@@ -555,6 +620,69 @@ export class WhaleMemory {
     entry.lastAt = this.now()
     this.#save()
     return { ok: true, group: entry }
+  }
+
+  /**
+   * 改一个人**已有的**档案：印象可覆盖，备注可换、可删，名字可改。
+   *
+   * 为什么不继续往 rememberPerson 里堆参数：那个方法的语义是「记住新的东西」，
+   * 只增不减；而「旧印象过时了」「这条备注写错了」是另一件事。
+   * 混在一起还会带出一个错：只想整理档案时也把 lastAt 刷新成「刚聊过」，
+   * 面板上的「上次说话」就失真了。这里**不动 lastAt** —— 那是「上次说话」，
+   * 不是「上次整理」；人物刚说过话时它本来就已经是现在。
+   *
+   * @param {string} uin
+   * @param {{name?:string, impression?:string, note?:string, replaceNote?:string, removeNote?:string}} patch
+   */
+  revisePerson(uin, patch = {}) {
+    const id = String(uin || '').replace(/\D/g, '')
+    const person = this.data.people[id]
+    if (!id || !person) return { ok: false, error: '没有这个人' }
+    const notes = Array.isArray(person.notes) ? person.notes : []
+    const changed = []
+
+    if (patch.name) {
+      const name = brief(patch.name, 40)
+      if (name && name !== person.name) {
+        person.name = name
+        changed.push('名字')
+      }
+    }
+    if (patch.impression !== undefined) {
+      const impression = brief(patch.impression, 120)
+      if (impression !== String(person.impression || '')) {
+        person.impression = impression
+        changed.push('印象')
+      }
+    }
+    if (patch.removeNote) {
+      // 空目标不能放过去：normalize('') 是空串，而任何字符串都 includes('')，
+      // 一次漏传就会把整本备注删光。和 forgetFact 那条是同一个坑。
+      const target = normalize(patch.removeNote)
+      if (target) {
+        const next = notes.filter((note) => !normalize(note).includes(target))
+        if (next.length !== notes.length) {
+          person.notes = next
+          changed.push('删备注')
+        }
+      }
+    } else if (patch.note) {
+      const note = brief(patch.note, 160)
+      if (note) {
+        const old = normalize(patch.replaceNote)
+        const index = old ? notes.findIndex((item) => normalize(item).includes(old)) : -1
+        if (index >= 0) {
+          person.notes = [...notes]
+          person.notes[index] = note
+          changed.push('改备注')
+        } else if (!notes.some((item) => normalize(item) === normalize(note))) {
+          person.notes = [...notes, note].slice(-20)
+          changed.push('加备注')
+        }
+      }
+    }
+    if (changed.length) this.#save()
+    return { ok: true, person, changed }
   }
 
   forgetPerson(uin) {

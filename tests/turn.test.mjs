@@ -207,6 +207,134 @@ await check('给模型的上下文里带上了说话风格和对方原话', () =
 })
 
 // ── 灵魂与手感 ────────────────────────────────────────────────
+await check('人物档案规则只在真有 remember_person 时出现', () => {
+  const base = {
+    event: { payload: { text: '在吗', senderName: '老王' }, from: '20002' },
+    persona: { name: '深蓝' },
+    memory: {},
+  }
+  assert.doesNotMatch(buildPrompt(base), /【人物档案】/, '工具都没有，不许教它去写')
+  assert.match(buildPrompt({ ...base, toolLine: '可用工具：remember_person。' }), /【人物档案】/)
+})
+
+await check('人物档案分两栏：印象是标签，备注是还挂着的事，闲聊不记备注', () => {
+  // 回归：以前只写「谁是谁、聊过什么、印象是什么」，三个词并列，
+  // 结果印象栏长期空着、备注栏塞满「老大」「主人」这种不是互动的东西。
+  const prompt = buildPrompt({
+    event: { payload: { text: '你说这个', senderName: '老王' }, from: '20002' },
+    persona: { name: '深蓝' },
+    toolLine: '可用工具：remember_person。',
+    memory: { person: { uin: '20002', name: '老王', notes: [], impression: '' } },
+  })
+  assert.match(prompt, /印象（impression）= 这个人是块什么料/, '印象要说明它写的是「什么人」')
+  assert.match(prompt, /备注（note）= 我和他之间还没了的事/, '备注要说明它写的是「没办完的事」')
+  assert.match(prompt, /一般聊天不打备注/, '不写这条，备注就会变成聊天流水账')
+  assert.match(prompt, /没约、没欠、没要等的，一句都别记/)
+  assert.match(prompt, /办完就 forget_note 删掉/, '「完成后擦除」必须写进去')
+  assert.match(prompt, /印象是覆盖不是追加/)
+})
+
+await check('档案空白时催它打印象，已有印象就不再提', () => {
+  const base = {
+    event: { payload: { text: '你说这个', senderName: '老王' }, from: '20002' },
+    persona: { name: '深蓝' },
+    toolLine: '可用工具：remember_person。',
+    peopleNudge: 'impression',
+  }
+  const blank = buildPrompt({ ...base, memory: { person: { uin: '20002', name: '老王', notes: [], impression: '' } } })
+  assert.match(blank, /这个人你还没留下印象/, '空白档案要明确催一次，否则它永远想不起来写')
+  const filled = buildPrompt({ ...base, memory: { person: { uin: '20002', name: '老王', notes: [], impression: '写小说的，脾气冲' } } })
+  assert.doesNotMatch(filled, /这个人你还没留下印象/, '已经有印象就别每轮都催')
+  // 没给 peopleNudge（节流掉了 / 工具关着）也不许催
+  assert.doesNotMatch(
+    buildPrompt({ ...base, peopleNudge: '', memory: { person: { uin: '20002', name: '老王', notes: [], impression: '' } } }),
+    /这个人你还没留下印象/,
+  )
+})
+
+await check('备注在提示词里叫「还挂着的事」，并提醒办完删掉', () => {
+  const prompt = buildPrompt({
+    event: { payload: { text: '那个看完了', senderName: '老王' }, from: '20002' },
+    persona: { name: '深蓝' },
+    memory: { person: { uin: '20002', name: '老王', notes: ['答应帮我看大纲'], impression: '写小说的' } },
+  })
+  assert.match(prompt, /还挂着的事：答应帮我看大纲/)
+  assert.match(prompt, /办完了就 forget_note 删掉/)
+})
+
+await check('补印象有节流：同一个人 6 小时内只催一次', async () => {
+  const ctx = open()
+  const prompts = []
+  const turn = makeTurn(ctx, {
+    tools: { has: () => true, prompt: () => '可用工具：remember_person。', call: async () => ({ ok: true }) },
+    runner: async (prompt) => {
+      prompts.push(prompt)
+      return { text: '嗯', usage: null }
+    },
+  })
+  const say = () => raw({ from: '20009', text: '我最近在写一本赛博修仙' })
+  await turn.handle(say())
+  await new Promise((r) => setTimeout(r, 30))
+  await turn.handle(say())
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(prompts.length, 2, '两条消息都要回')
+  assert.match(prompts[0], /这个人你还没留下印象/, '第一次见到这人说话，该催一次')
+  assert.doesNotMatch(prompts[1], /这个人你还没留下印象/, '同一人 6 小时内不许反复催，否则每句都白烧一次工具调用')
+})
+
+await check('太短的话不算素材：不拿「嗯」「在吗」去打印象', async () => {
+  const ctx = open()
+  const prompts = []
+  const turn = makeTurn(ctx, {
+    tools: { has: () => true, prompt: () => '可用工具：remember_person。', call: async () => ({ ok: true }) },
+    runner: async (prompt) => {
+      prompts.push(prompt)
+      return { text: '嗯', usage: null }
+    },
+  })
+  await turn.handle(raw({ from: '20010', text: '嗯' }))
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(prompts.length, 1)
+  assert.doesNotMatch(prompts[0], /这个人你还没留下印象/)
+})
+
+await check('群里 @ 了别人：提示词里要有人名和 QQ，群成员名单只问一次', async () => {
+  const ctx = open()
+  let memberCalls = 0
+  ctx.channel.groupMembers = async (id) => {
+    memberCalls += 1
+    assert.equal(String(id), '900')
+    return [
+      { user_id: 30001, card: '老王' },
+      { user_id: 40001, nickname: '小李' },
+    ]
+  }
+  let seen = ''
+  const turn = makeTurn(ctx, {
+    runner: async (prompt) => {
+      seen = prompt
+      return { text: '嗯', usage: null }
+    },
+  })
+  const groupRaw = (over = {}) => raw({
+    scope: SCOPE.GROUP,
+    from: '20002',
+    text: '你看这个',
+    atMe: true,
+    payload: { groupId: '900', senderName: '小李', atOthers: ['30001'] },
+    ...over,
+  })
+  await turn.handle(groupRaw())
+  await new Promise((r) => setTimeout(r, 30))
+  assert.match(seen, /这条消息还 @ 了：老王（QQ 30001）/)
+  assert.match(seen, /这条消息 @ 的人：[\s\S]*老王（QQ 30001）/)
+  assert.equal(memberCalls, 1)
+
+  // 同一个人第二次被 @：走 10 分钟缓存，不再问协议端。
+  await turn.handle(groupRaw({ text: '老王你说呢' }))
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(memberCalls, 1, '同一个群 10 分钟内只问一次，别每句都等一个网络往返')
+})
 await check('灵魂文件进提示词：他说「你是谁」时用的是那份设定', () => {
   const prompt = buildPrompt({
     event: { payload: { text: '你是谁', senderName: '老王' }, from: '20002' },
@@ -226,6 +354,24 @@ await check('灵魂文件读不到时退回出厂人设，不许变成没有身�
   })
   assert.match(prompt, /出厂人设/, '读不到灵魂文件时要退回出厂人设')
   assert.match(prompt, /忠诚，认实力不认嘴皮子。/)
+})
+
+await check('应用人设正文开关：只关正文，灵魂文件和基础身份照旧', () => {
+  const base = {
+    event: { payload: { text: '你是谁', senderName: '老王' }, from: '20002' },
+    persona: { name: '深蓝', persona: '主人写的人设：忠诚，认实力不认嘴皮子。', ownerId: '20001', ownerName: '老大' },
+    soul: '灵魂文件里的底色：护短，话少。',
+  }
+  const on = buildPrompt(base)
+  assert.match(on, /主人写的人设：忠诚/, '默认（没写开关）必须照旧应用人设')
+  assert.match(on, /灵魂文件里的底色：护短/)
+
+  const off = buildPrompt({ ...base, persona: { ...base.persona, enabled: false } })
+  assert.doesNotMatch(off, /主人写的人设：忠诚/, '关掉后不许再注入人设正文')
+  assert.match(off, /灵魂文件里的底色：护短/, '灵魂文件是他自己的设定，不受这个开关影响')
+  assert.match(off, /你的名字：深蓝/, '名字是基础身份，关人设不能一起关掉')
+  assert.match(off, /主人是 QQ 20001/, '主人识别是基础身份，必须保留')
+  assert.match(off, /你称呼主人：老大/)
 })
 
 await check('学到的手感进提示词：那一行要跟着场景走', () => {
@@ -753,6 +899,27 @@ await check('工具调失败也记：次数要算，成功率要掉', async () =
   assert.equal(row.rate, 0, '失败一次的成功率就是 0，不能装作没发生')
 })
 
+await check('技能被关掉的调用不算一次失败：skill_off 不进记账，不留死循环', async () => {
+  const ctx = open()
+  const script = [
+    { text: '[tool:at_person] {"qq":"10001","text":"在吗"}', reasoning: '@一下', usage: null },
+    { text: '好', reasoning: '回了', usage: null },
+  ]
+  const turn = makeTurn(ctx, {
+    tools: {
+      has: () => true,
+      prompt: () => '可用工具：at_person。',
+      call: async () => ({ ok: false, code: 'skill_off', error: '「群里@人」这一项已经关掉了，要用先去面板打开' }),
+    },
+    runner: async () => script.shift(),
+  })
+  await turn.handle(raw())
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  const row = ctx.runtime.skills().groups.flatMap((group) => group.items).find((item) => item.id === 'media.at')
+  assert.equal(row.uses, 0, '技能压根没执行，不该算一次使用')
+  assert.equal(row.rate, null, '没用过就是没用过，不是成功率 0')
+})
+
 await check('发小黄脸关掉：提示词不再教 [face:id]，回复里写的也不发出去', async () => {
   // 开关以前只挡 tools.call，而 [face:14] 是**发送层**解释的，
   // 所以关着照样能发 —— 用户看到的就是「开关没用」。
@@ -1030,6 +1197,28 @@ await check('messageId 只在 payload：引用回复与原生语音都要拿得�
   assert.equal(heardWith, 'msg-88', '原生转写要拿到 payload.messageId，不能因顶层字段缺失被跳过')
 })
 
+await check('语音识别把握不大：候选和「别当原话」的提示要进提示词', () => {
+  const low = buildPrompt({
+    event: { from: '20002', payload: { text: '' } },
+    persona: { name: '深蓝' },
+    voiceText: '天蓝你太大',
+    voiceConfidence: 0.19,
+    voiceAlternates: ['天蓝你在哪', '天蓝你在那'],
+  })
+  assert.match(low, /对方发来语音，转成文字是：/)
+  assert.match(low, /天蓝你太大/)
+  assert.match(low, /识别把握不大/)
+  assert.match(low, /天蓝你在哪/)
+  assert.match(low, /不要把听错的字当成原话/)
+  const high = buildPrompt({
+    event: { from: '20002', payload: { text: '' } },
+    persona: { name: '深蓝' },
+    voiceText: '原生转写结果',
+    voiceConfidence: 1,
+  })
+  assert.doesNotMatch(high, /识别把握不大/, '把握大时不要平白加一段免责声明')
+})
+
 await check('群聊接话概率：叫名字也掷骰，真 @ 与主人仍必接', async () => {
   // 回归：面板的「群聊接话概率」必须对叫名字/在吗这类软触发生效，
   // 否则写 30% 而群里每句带名字都接，等于开关空转。
@@ -1056,6 +1245,59 @@ await check('群聊接话概率：叫名字也掷骰，真 @ 与主人仍必接'
     0,
     '主人 @ 别人时不该抢话',
   )
+})
+
+await check('续聊窗口按人：别人在窗口里说话不算续聊', async () => {
+  const probe = async (from, text = '今天降温了', chance = 100) => {
+    const ctx = open()
+    runtimeChance(ctx, chance)
+    ctx.runtime.markActive('group:555', undefined, true, '20002')
+    let sent = 0
+    ctx.channel.say = async () => { sent += 1; return { message_id: sent } }
+    const turn = makeTurn(ctx)
+    await turn.handle(raw({ scope: SCOPE.GROUP, from, text, payload: { groupId: '555' } }))
+    await new Promise((r) => setTimeout(r, 20))
+    return sent
+  }
+  assert.equal(await probe('20002'), 1, '窗口里的人接着说是续聊')
+  assert.equal(await probe('20003'), 0, '别人的普通消息不该被算成续聊')
+  // 「在吗/出来」以前是硬豁免（必回）；现在也走概率，窗口里同样不是必接。
+  assert.equal(await probe('20002', '在吗', 0), 0, '窗口里说「在吗」在 0% 时也不该必接')
+  assert.equal(await probe('20002', '在吗', 100), 1, '100% 时照常接')
+})
+
+await check('窗口里也不是必接：换人接话同样按概率', async () => {
+  const probe = async (chance) => {
+    const ctx = open()
+    runtimeChance(ctx, chance)
+    const desk = new AttentionDesk({ config: ctx.runtime.config, now: () => BASE })
+    desk.open('group:555', '20002')
+    desk.lastReply.set('group:555', '刚才那句话')
+    let sent = 0
+    ctx.channel.say = async () => { sent += 1; return { message_id: sent } }
+    const turn = makeTurn(ctx, { attention: desk })
+    await turn.handle(raw({ scope: SCOPE.GROUP, from: '20003', text: '你刚才说啥', payload: { groupId: '555' } }))
+    await new Promise((r) => setTimeout(r, 20))
+    return sent
+  }
+  assert.equal(await probe(0), 0, '0% 时换人接话也不能必接')
+  assert.equal(await probe(100), 1, '100% 时照常接')
+})
+
+await check('兴趣词：一行多个词能命中，且命中也要掷骰', async () => {
+  const probe = async (chance) => {
+    const ctx = open()
+    runtimeChance(ctx, chance)
+    ctx.runtime.setConfig('group.interests', ['电影。美剧。'], { confirm: false })
+    let sent = 0
+    ctx.channel.say = async () => { sent += 1; return { message_id: sent } }
+    const turn = makeTurn(ctx)
+    await turn.handle(raw({ scope: SCOPE.GROUP, text: '昨晚那部美剧真好看', payload: { groupId: '555' } }))
+    await new Promise((r) => setTimeout(r, 20))
+    return sent
+  }
+  assert.equal(await probe(0), 0, '兴趣词在 0% 时不该必接')
+  assert.equal(await probe(100), 1, '兴趣词命中、100% 时照常接')
 })
 
 await check('群聊只拦内部排障内容，正常聊天不误杀', () => {

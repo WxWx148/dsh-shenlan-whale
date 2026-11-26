@@ -85,7 +85,7 @@ export async function backfillMissed(input = {}) {
       if (messageId) {
         seen.add(messageId)
         // 让「重复投递」的闸门也知道这条已经记过：重连后协议端可能再推一遍
-        if (typeof runtime.claimMessage === 'function' && !runtime.claimMessage(messageId)) {
+        if (typeof runtime.claimMessage === 'function' && !runtime.claimMessage(messageId, event.conversation)) {
           skipped += 1
           continue
         }

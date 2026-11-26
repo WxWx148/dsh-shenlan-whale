@@ -39,15 +39,20 @@ function interestMatched(text, interests) {
   const body = String(text || '').toLowerCase()
   if (!body) return false
   for (const raw of Array.isArray(interests) ? interests : []) {
-    const word = String(raw || '').trim()
-    if (!word) continue
-    const terms = [word, ...(INTEREST_CONCEPTS[word] || [])]
-    if (terms.some((term) => {
-      const value = String(term || '').toLowerCase()
-      if (!value) return false
-      if (/^[a-z0-9]+$/i.test(value)) return body.includes(value)
-      return value.length >= 2 ? body.includes(value) : body.includes(value)
-    })) return true
+    // 面板是「一行一个词」，但用户常常一行写好几个：「电影。美剧。游戏」。
+    // 以前整行当一个字面词去比，这种填法永远匹配不上 —— 用户以为配了兴趣，
+    // 实际一个都没生效。这里按中英文标点/空白拆开，每个词各自匹配。
+    const words = String(raw || '').split(/[。，,、;；\s/|]+/).map((one) => one.trim()).filter(Boolean)
+    for (const word of words) {
+      // 概念表的键有大写（AI），用户写「ai」也要认；中文 toUpperCase 不变。
+      const terms = [word, ...(INTEREST_CONCEPTS[word] || INTEREST_CONCEPTS[word.toUpperCase()] || [])]
+      if (terms.some((term) => {
+        const value = String(term || '').toLowerCase()
+        if (!value) return false
+        if (/^[a-z0-9]+$/i.test(value)) return body.includes(value)
+        return value.length >= 2 ? body.includes(value) : body.includes(value)
+      })) return true
+    }
   }
   return false
 }
@@ -165,7 +170,10 @@ export function route(event, ctx = {}) {
         trigger: 'follow_up',
         // 换人接话是「这个人正在对深蓝说」，不是可接可不接的续聊；
         // 后面的接话概率不该再把这一条随机吞掉。
-        handoff: Boolean(ctx.attention.handoffFrom),
+        // 只有 handoffFrom 非空才算换人：窗口是自己的（why:'window'）不算 ——
+        // 早先这里写的是 `Boolean(ctx.attention.handoffFrom)`，已是这个语义，
+        // 但显式比较 why 让「群级 `*` 窗口命中」也不会被误当成换人。
+        handoff: Boolean(ctx.attention.handoffFrom) && ctx.attention.why !== 'window',
         reason: ctx.attention.handoffFrom ? `接话换人：${ctx.attention.handoffFrom} 已经停了` : '刚聊过，窗口里接着聊',
       }
     }

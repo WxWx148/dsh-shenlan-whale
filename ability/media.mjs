@@ -91,12 +91,13 @@ export async function fetchImageBytes(url, options = {}) {
       signal: AbortSignal.timeout(Math.max(1000, Number(options.timeoutMs) || 12_000)),
     })
     if (!res.ok) return null
-    const type = String(res.headers?.get?.('content-type') || '')
-    if (type && !type.startsWith('image/')) return null
     const declared = Number(res.headers?.get?.('content-length') || 0)
     if (declared && declared > maxBytes) return null
     const buf = Buffer.from(await res.arrayBuffer())
-    return buf.length && buf.length <= maxBytes ? buf : null
+    if (!buf.length || buf.length > maxBytes) return null
+    // 认文件头，不认 content-type：腾讯的图经常回 application/octet-stream，
+    // 按类型挡会把好图拒掉，转发里的图（尤其嵌套那层）最常这样。
+    return extOf(buf) ? buf : null
   } catch {
     return null
   }
@@ -113,7 +114,7 @@ export async function persistImage(input = {}) {
   const maxBytes = Number(input.maxBytes) || DEFAULT_MAX_BYTES
   const channel = input.channel || null
 
-  const local = String(pic.file || '').replace(/^file:\/\//, '')
+  const local = String(pic.file || pic.path || '').replace(/^file:\/\//, '')
   if (local && /^([A-Za-z]:[\\/]|\/)/.test(local)) {
     try {
       if (existsSync(local) && statSync(local).size <= maxBytes) {
@@ -125,7 +126,8 @@ export async function persistImage(input = {}) {
 
   if (channel && typeof channel.getImage === 'function') {
     try {
-      const got = await channel.getImage(pic.file || pic.url || '')
+      // file_id 才是协议端自己的索引；file 只是 QQ 的原始文件名，常常取不到
+      const got = await channel.getImage(pic.fileId || pic.file || pic.url || '')
       if (got?.base64) {
         const saved = saveImageBytes(dir, Buffer.from(got.base64, 'base64'), { maxBytes })
         if (saved.ok) return saved

@@ -200,8 +200,8 @@ await check('说话参数：进化值被用户配置封顶，规则块直接可�
   assert.match(guide, /最多 2 条/, '规则块要用进化后的条数')
   assert.match(guide, /群里 1~2 条/)
   assert.match(guide, /想多说就说/, '话多话少要真的进规则块')
-  // 预算 360 时 brief/chatty 档会被尾部截断，静默丢掉详略规则；抬到 400 后全部规则都在。
-  assert.ok(guide.length <= 400, `规则块不能写成文章，实际 ${guide.length} 字`)
+  // 预算 800 容得下全部规则；再小 brief/chatty 档会被尾部整行截断，静默丢掉详略规则。
+  assert.ok(guide.length <= 800, `规则块不能写成文章，实际 ${guide.length} 字`)
 })
 
 await check('出站：QQ 只给一句话，代码和链接一律不出门', () => {
@@ -798,6 +798,29 @@ await check('配置改自动关阈值，运行时的技能簿立刻跟上', () =
   assert.equal(runtime.skillBook.failStreakLimit, 1, '改完要马上生效，不能等重启')
   const r = runtime.recordSkill('talk.reply', false)
   assert.equal(r.autoOff, true)
+})
+
+await check('启动时就读配置里的自动关阈值：写 0 不能按默认 3 跑', () => {
+  // 线上真况：配置 11/23 就改成 0（永不自动关），但每次重启后
+  // skillBook 仍按构造默认的 3 跑，连续失败三次就把技能关掉 ——
+  // 面板显示 0，行为却是 3。只有改过配置才会同步，启动时没人调 #reconfigure。
+  const dir = sandbox()
+  writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ skills: { autoOffAfterFails: 0 } }), 'utf8')
+  const runtime = new Runtime({ dir, now: () => AT })
+  assert.equal(runtime.config.skills.autoOffAfterFails, 0)
+  assert.equal(runtime.skillBook.failStreakLimit, 0, '构造时就要读到 0，不许用默认的 3')
+  for (let i = 0; i < 6; i += 1) {
+    assert.equal(runtime.recordSkill('do.code', false).autoOff, false, '阈值 0 时连败也不能自动关')
+  }
+  assert.equal(runtime.skillBook.states['do.code'], undefined, '技能还开着')
+
+  // 反向：写 2 就该两次关，确认不是把自动关闭整个废掉
+  const dir2 = sandbox()
+  writeFileSync(path.join(dir2, 'config.json'), JSON.stringify({ skills: { autoOffAfterFails: 2 } }), 'utf8')
+  const rt2 = new Runtime({ dir: dir2, now: () => AT })
+  assert.equal(rt2.skillBook.failStreakLimit, 2)
+  assert.equal(rt2.recordSkill('do.code', false).autoOff, false)
+  assert.equal(rt2.recordSkill('do.code', false).autoOff, true)
 })
 
 // ── 实现检查：面板说「会」之前，先确认底下真的有东西 ──────────

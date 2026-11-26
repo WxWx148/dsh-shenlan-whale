@@ -45,6 +45,27 @@ await check('闲聊与动作分档：问候走闲聊，动手的话走全表', (
   assert.equal(needsFullTools(''), false)
 })
 
+await check('改人设的话要走全表，不能掉进闲聊档让模型以为什么工具都没有', () => {
+  // 线上真实对话：主人说「把这段灵魂人设替换进去」，被判成 chat 档，
+  // 工具表里没有 revise_persona，模型就编出 soul_edit 说「没接上」。
+  for (const text of ['把这段灵魂人设替换进去', '改一下你的性格设定', '更新你的灵魂', '替换你自己的人设']) {
+    assert.equal(needsFullTools(text), true, `「${text}」该走全表`)
+  }
+  // 纯问候仍走闲聊，别为了这条把分档整个废掉
+  for (const text of ['在吗', '晚安', '哈哈']) {
+    assert.equal(needsFullTools(text), false, `「${text}」不该走全表`)
+  }
+})
+
+await check('全档工具行把人设和沙箱说成两条路，堵住「工作目录外够不着」的借口', () => {
+  const full = createTools().prompt({ mode: 'full' })
+  assert.match(full, /revise_persona/)
+  assert.match(full, /不经沙箱|不用 file_read/)
+  assert.match(full, /不用你提供路径/)
+  // 三条路要分开讲，别再让模型从「沙箱只写 out/」推出人设也改不了
+  assert.match(full, /改自己分三条路/)
+})
+
 await check('闲聊档少列一半工具，但常用工具一个不少；动作档仍是全表', () => {
   const tools = createTools()
   const all = tools.names()

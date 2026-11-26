@@ -63,6 +63,25 @@ export { REGIONS }
 /** 语气档：前端只认这四个，颜色由样式表决定，文案不用关心色值 */
 const TONE = Object.freeze({ OK: 'ok', WARN: 'warn', BAD: 'bad', IDLE: 'idle' })
 
+/**
+ * 自主活动页每一行左侧那个小标签。
+ *
+ * 以前直接显示日志里的 kind 原文，于是页面上是 `search` / `reflect` / `learn`
+ * 这种英文单词 —— 用户看的是「他今天自己干了什么」，不该先翻译一遍。
+ * 认不出来的 kind 才回落成原文（新增活动类型时不会显示成空白）。
+ */
+const ACTIVITY_LABEL = Object.freeze({
+  search: '找资料',
+  reflect: '想一想',
+  learn: '学东西',
+  wonder: '发呆想想',
+  proactive: '主动开口',
+  interject: '插一句',
+  qzone: '写说说',
+  notebook: '写本子',
+  activity: '自主活动',
+})
+
 // ── 排版用的格式化 ──────────────────────────────────────────────
 // 全是纯函数：同样的输入永远同样的字，方便用例逐条钉住。
 
@@ -1755,7 +1774,7 @@ export function detailView(input = {}) {
         ...page.rows.map((row) => ({
           id: String(row.id || `${row.at}`),
           title: clockText(row.at),
-          meta: String(row.kind || '活动'),
+          meta: ACTIVITY_LABEL[String(row.kind || '')] || String(row.kind || '活动'),
           desc: String(row.text || ''),
           aside: activitySpendText(row),
           tone: TONE.IDLE,
@@ -2228,15 +2247,23 @@ export function detailView(input = {}) {
       value: String(item.text || ''),
       undo: { type: 'fact', text: String(item.text || '') },
     }))
-    const peopleRows = people.map((item) => ({
-      id: 'person-' + item.uin,
-      title: item.name || item.uin,
-      meta: `人物 · ${item.uin}${item.lastAt ? ' · 上次说话 ' + agoText(item.lastAt) : ''}`,
-      desc: (item.impression ? '印象：' + item.impression + '；' : '') + ((item.notes || []).join('；') || '还没有备注'),
-      actions: [edit('edit-person', '改'), edit('forget-person', '删')],
-      value: item.uin,
-      undo: { type: 'person', uin: item.uin, name: item.name || '', impression: item.impression || '', note: (item.notes || [])[0] || '' },
-    }))
+    const peopleRows = people.map((item) => {
+      // 备注会一直长到 20 条，整本摊在一行里会把列表撑成一面墙。
+      // 只给最近两条 + 总数，想翻全的进「改」看档案。
+      const notes = Array.isArray(item.notes) ? item.notes : []
+      const noteText = notes.length
+        ? `备注 ${notes.length} 条：${notes.slice(-2).map((note) => String(note).slice(0, 60)).join('；')}`
+        : '还没有备注'
+      return {
+        id: 'person-' + item.uin,
+        title: item.name || item.uin,
+        meta: `人物 · ${item.uin}${item.lastAt ? ' · 上次说话 ' + agoText(item.lastAt) : ''}`,
+        desc: (item.impression ? '印象：' + item.impression + '；' : '') + noteText,
+        actions: [edit('edit-person', '改'), edit('forget-person', '删')],
+        value: item.uin,
+        undo: { type: 'person', uin: item.uin, name: item.name || '', impression: item.impression || '', note: notes[0] || '' },
+      }
+    })
     const groupRows = groups.map((item) => ({
       id: 'group-' + item.groupId,
       title: item.label || ('群 ' + item.groupId),

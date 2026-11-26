@@ -43,6 +43,64 @@ await check('people: name and notes dedupe', () => {
   assert.equal(person.notes.length, 1)
 })
 
+// 人物档案要能「维护」：印象覆盖、备注替换/删除，而且按号、按名字都找得到。
+// 以前只能追加备注、印象只能靠 remember_person 顺带写 —— 旧的写错了只能去面板改。
+await check('人物档案：按号/名字找得到，印象可覆盖、备注可换可删', () => {
+  memory.rememberPerson('200000001', { impression: '熟人' })
+  memory.rememberPerson('200000001', { note: '在北京工作' })
+  assert.equal(memory.resolvePerson('200000001')[0].uin, '200000001')
+  assert.equal(memory.resolvePerson('大哥')[0].uin, '200000001')
+
+  const revised = memory.revisePerson('200000001', { note: '在上海工作', replaceNote: '北京' })
+  assert.equal(revised.ok, true)
+  assert.deepEqual(revised.changed, ['改备注'])
+  assert.ok(memory.person('200000001').notes.includes('在上海工作'))
+  assert.ok(!memory.person('200000001').notes.includes('在北京工作'))
+
+  const impression = memory.revisePerson('200000001', { impression: '老熟人，话不多' })
+  assert.equal(impression.ok, true)
+  assert.equal(memory.person('200000001').impression, '老熟人，话不多')
+
+  const removed = memory.revisePerson('200000001', { removeNote: '在上海' })
+  assert.equal(removed.ok, true)
+  assert.equal(memory.person('200000001').notes.length, 1, '只删掉对上的那条，别的备注不能陪葬')
+  // 空目标不能把整本备注删光：normalize('') 是空串，任何字符串都 includes('')
+  const before = memory.person('200000001').notes.length
+  memory.revisePerson('200000001', { removeNote: '   ' })
+  assert.equal(memory.person('200000001').notes.length, before)
+})
+
+await check('digest 把同一条消息里被 @ 的人也带上档案', () => {
+  memory.rememberPerson('30001', { name: '老王', impression: '写小说的', note: '群里的二哥' })
+  const digest = memory.digest({ forUser: '200000001', others: ['30001'] })
+  const other = digest.people.find((item) => item.uin === '30001')
+  assert.ok(other, '被 @ 的人要在 people 里')
+  assert.equal(other.name, '老王')
+  assert.equal(other.impression, '写小说的')
+  assert.deepEqual(other.notes, ['群里的二哥'])
+})
+
+await check('提示词：@ 的人有名字和 QQ，历史里的 @号码还原成人名', () => {
+  const prompt = buildPrompt({
+    event: {
+      from: '200000001',
+      scope: 'group',
+      payload: { text: '老王你看这个', senderName: '大哥', groupId: '9', atOthers: ['30001', '40001'], atNames: { 30001: '老王' } },
+    },
+    persona: { name: '深蓝鲸' },
+    memory: memory.digest({ forUser: '200000001', others: ['30001', '40001'] }),
+    peopleNames: memory.names(),
+    toolLine: '可用工具：remember_person。',
+    recent: [{ from: 'other', name: '大哥', uin: '200000001', text: '刚才 @30001 说的' }],
+  })
+  assert.match(prompt, /【人物档案】/, '要告诉模型这本人情簿怎么维护')
+  assert.match(prompt, /这条消息 @ 的人：/)
+  assert.match(prompt, /老王（QQ 30001）：印象：写小说的/)
+  assert.match(prompt, /QQ 40001（档案里还没有名字）/, '档案里没有的人至少要留个号，不能装看不见')
+  assert.match(prompt, /这条消息还 @ 了：老王（QQ 30001）、QQ 40001/)
+  assert.match(prompt, /刚才 @老王（QQ 30001） 说的/, '历史里的 @号码要还原成人名')
+})
+
 await check('prompt carries facts and person', () => {
   memory.rememberFact('我在上海')
   const prompt = buildPrompt({

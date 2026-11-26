@@ -118,7 +118,12 @@ export function digestForward(nodes = [], options = {}) {
       continue
     }
     const body = block.text.length > maxLine ? `${block.text.slice(0, maxLine)}…（这条较长，已截断）` : block.text
-    const line = `${block.at ? `[${timeText(block.at)}] ` : ''}${block.sender ? `${block.sender}：` : ''}${body}${block.images && !body.includes('[图片]') ? '［附图］' : ''}`
+    // 图要说几张：只写「附图」，模型不知道还有第二第三张，
+    // 也就不会用 image_read 的 index 去看后面那张（转发里的图常不止一张）。
+    const picNote = block.images && !body.includes('[图片]')
+      ? `［附图${block.images > 1 ? ` ${block.images} 张` : ''}］`
+      : ''
+    const line = `${block.at ? `[${timeText(block.at)}] ` : ''}${block.sender ? `${block.sender}：` : ''}${body}${picNote}`
     if (used + line.length > maxChars) {
       // 一条都还没放进去时不能截：否则每次翻页都返回同一段空内容，
       // 调用方永远前进不了 —— 线上就卡在这里（反复调、永远「还差 8 条」）。
@@ -143,8 +148,11 @@ export function digestForward(nodes = [], options = {}) {
   // 会让人以为整段转发就这些，模型也不会想到后面还有内容。
   const realTotal = Math.max(messageCount, Math.max(0, Number(options.total) || 0))
   const partial = realTotal > messageCount
+  // 嵌套转发展开出来的内容也在这个数组里。不点明的话，模型会把「转发里套的
+  // 3 条」算成「这个群里有 3 个人说过话」，谁转的谁说的就全乱了。
+  const nested = Math.max(0, Number(options.nested) || 0)
   const mergedNote = totalMessages !== messageCount ? `，同一个人的连发已合并成 ${totalMessages} 段` : ''
-  const head = `转发聊天记录：共 ${realTotal} 条消息${mergedNote}${span ? `，跨 ${Math.max(1, Math.round(span / 60000))} 分钟` : ''}${noise ? `，另有 ${noise} 条系统消息已略去` : ''}${gaps ? `，中间有 ${gaps} 处间隔` : ''}。` +
+  const head = `转发聊天记录：共 ${realTotal} 条消息${nested ? `（其中 ${Math.min(nested, totalMessages)} 段是转发里又套的转发，行首的 ↳ 表示嵌套层数）` : ''}${mergedNote}${span ? `，跨 ${Math.max(1, Math.round(span / 60000))} 分钟` : ''}${noise ? `，另有 ${noise} 条系统消息已略去` : ''}${gaps ? `，中间有 ${gaps} 处间隔` : ''}。` +
     (partial ? `这次先展开 ${messageCount} 条，后面的用 read_forward_more 接着看。` : '') +
     (options.truncated === true ? '协议端一次最多给 200 条，真实条数可能更多。' : '')
   return {

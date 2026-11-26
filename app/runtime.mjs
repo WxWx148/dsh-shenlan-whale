@@ -17,7 +17,8 @@
  */
 
 import path from 'node:path'
-import { copyFileSync, existsSync, readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { backupCorrupt, loadConfig, openJournal, paths, quarantineIfCorrupt, readJson, saveConfig, writeJson } from '../base/core.mjs'
 import { EventTagger, KIND, repairGroupConversations } from '../facts/index.mjs'
@@ -39,6 +40,15 @@ import { PENDING_KEYS, RISK, find, isPending } from '../truth/index.mjs'
 import { auditFilter, severityOf, tracePass } from '../base/log.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
+
+/**
+ * 跨进程消息认领的有效期。
+ *
+ * 不能太短：另一个宿主刚认领、模型还在生成回复，这时让第二个进程抢走就会回两遍。
+ * 不能太长：认领它的进程如果崩了，这段时间里这条消息就永远没人处理。
+ * 十分钟与入站去重 TTL 同一口径。
+ */
+const CLAIM_TTL_MS = 10 * 60_000
 
 /**
  * 包里唯一一份版本号，不另存一份防止对不上。
@@ -145,6 +155,9 @@ export class Runtime {
     if (!input.dir) throw new TypeError('Runtime 需要数据目录 dir')
     this.dir = String(input.dir)
     this.now = input.now || (() => Date.now())
+    // 认领文件里记的进程号。允许测试注入，用来模拟「另一台宿主」；
+    // 真实运行时就是 process.pid。
+    this.pid = Number(input.pid) || process.pid
     this.p = paths(this.dir)
     try {
       this.groupRepair = repairGroupConversations(this.dir)
@@ -210,7 +223,7 @@ export class Runtime {
     this.tagger = new EventTagger({
       ...this.#taggerOptions(),
       now: this.now,
-      isActive: (conversation) => this.isActive(conversation),
+      isActive: (conversation, who) => this.isActive(conversation, who),
     })
 
     const evolveFile = readJson(this.p.evolve, null)
@@ -226,7 +239,17 @@ export class Runtime {
     // 权重可以重学，教过的话丢了就得让他重说一遍。
     const skillFile = readJson(this.p.skills, null)
     const skillBackup = skillFile.ok ? '' : backupCorrupt(this.p.skills, this.now())
-    this.skillBook = new SkillBook({ data: skillFile.ok ? skillFile.value : null, now: this.now })
+    // 阈值必须在构造时就从配置读进来。以前这里只传 data，选项走默认的 3，
+    // 而 #reconfigure() 只有改配置/重载才调 —— 启动时配置里写 0（永不自动关）
+    // 照样按 3 跑，连续失败三次就把技能自动关掉。面板上显示 0，行为却是 3。
+    this.skillBook = new SkillBook({
+      data: skillFile.ok ? skillFile.value : null,
+      now: this.now,
+      options: {
+        autoOffAfterFails: this.config.skills?.autoOffAfterFails,
+        maxTaught: this.config.skills?.maxTaught,
+      },
+    })
 
     // 这一份是「真的能调」的工具表，从技能层的注册表拷一份到自己手里。
     // 为什么每个运行时各持一份而不是直接读全局：测试要能造出「什么都没接」的世界，
@@ -350,8 +373,15 @@ export class Runtime {
    * 重连补回、重复投递、多开一个连接，都可能把同一条 message_id 送两遍；
    * 不去重的话，聊天记录里同一句会出现两次，上下文也会被它多占一格。
    * 内存里留最近 5000 个；第一次用时从日志回填，重启后也能接上。
+   *
+   * **跨进程**：两个 DSH 窗口同时开着时，各进程的内存表互相看不见。
+   * 2026-11-23 实测 `events.jsonl`：30 分钟内 149 条消息有 95 条同一个 messageId
+   * 出现两遍。后果不只是重复回复 —— 「接话概率 40%」被两次独立掷骰变成 1-0.6²≈64%，
+   * 再加上换人/呼唤的豁免，观感就是「每句都在接」。
+   * 所以这里再加一道文件认领：数据目录下按 messageId 建一个 `.claim`，
+   * 原子创建（wx）成功才算自己的；另一个进程抢不到就直接跳过。
    */
-  claimMessage(messageId) {
+  claimMessage(messageId, conversation = '') {
     const id = String(messageId || '')
     if (!id) return true
     if (!this.seenMessageIds) {
@@ -369,12 +399,76 @@ export class Runtime {
       } catch {}
     }
     if (this.seenMessageIds.has(id)) return false
+    if (!this.#claimInboundFile(id, conversation)) return false
     this.seenMessageIds.add(id)
     if (this.seenMessageIds.size > 5000) {
       const oldest = this.seenMessageIds.values().next().value
       this.seenMessageIds.delete(oldest)
     }
     return true
+  }
+
+  /**
+   * 只做跨进程认领，不碰本进程的内存去重。
+   *
+   * 给 index.js 的 onRaw 用：同一台机器开了两个 DSH 时，「同意好友/入群」
+   * 这类在 turn 之前就执行的动作不能被两个进程各做一遍。
+   * turn 里的 claimMessage 之后还会再认领一次 —— 同一个 pid 的认领算自己人，
+   * 不会把自己的消息当重复丢掉。
+   */
+  claimInboundRaw(messageId, conversation = '') {
+    const id = String(messageId || '')
+    if (!id) return true
+    return this.#claimInboundFile(id, conversation)
+  }
+
+  /**
+   * 跨进程认领一条消息。返回 true = 这次归我处理。
+   *
+   * 文件不存在 → 原子创建成功 → 归我；已存在且是**本进程**之前认领的 → 也归我
+   * （onRaw 先认领、turn 再认一次）；别人才是跳过；超过 TTL 说明那个进程可能崩了，
+   * 抢回来，不能因为一个残留文件永久吞消息。
+   * 磁盘异常时返回 true：宁可偶尔重复一次，也不能因为写不了目录就把所有消息吞掉。
+   */
+  #claimInboundFile(id, conversation = '') {
+    const dir = path.join(this.dir, 'inbound-claims')
+    // 认领键带会话：message_id 在个别协议端实现里可能跨会话重复，
+    // 只按号码认领会把另一个群的正常消息误吞。
+    const file = path.join(dir, createHash('sha1').update(`${conversation}|${id}`).digest('hex') + '.claim')
+    const at = this.now()
+    const body = JSON.stringify({ id, conversation: String(conversation || ''), at, pid: this.pid })
+    try {
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+      writeFileSync(file, body, { flag: 'wx' })
+      this.#sweepClaims(at)
+      return true
+    } catch (error) {
+      if (error?.code !== 'EEXIST') return true
+    }
+    try {
+      const saved = JSON.parse(readFileSync(file, 'utf8'))
+      if (Number(saved?.pid) === this.pid) return true
+      if (at - statSync(file).mtimeMs < CLAIM_TTL_MS) return false
+      writeFileSync(file, body, 'utf8')
+      return true
+    } catch {
+      return true
+    }
+  }
+
+  /** 顺手清掉过期的认领文件：最多每分钟扫一次，文件数 = 十分钟内的消息量，很小 */
+  #sweepClaims(at) {
+    if (at - (this.claimsSweptAt || 0) < 60_000) return
+    this.claimsSweptAt = at
+    const dir = path.join(this.dir, 'inbound-claims')
+    try {
+      for (const name of readdirSync(dir)) {
+        const file = path.join(dir, name)
+        try {
+          if (at - statSync(file).mtimeMs > CLAIM_TTL_MS) unlinkSync(file)
+        } catch {}
+      }
+    } catch {}
   }
 
   /** 打完标就把事件落盘（只读事实先进库，后面回不回都不影响统计） */
@@ -508,6 +602,11 @@ export class Runtime {
     const result = record(this.behaviors, input)
     const used = String(input.tool || '')
     if (result.ok && used) {
+      // 「技能被关掉」不是一次使用，更不是一次失败：那道门根本没开。
+      // 记了账的后果很实在 —— 面板上这个技能的成功率掉到 0，进化会以为它没用，
+      // 于是越关越「没用」，主人再打开也看不到它该有的表现。
+      // 调用方用 code 标明这种情况（tools.mjs 的 skill_off），这里统一不记账。
+      if (String(input.code || '') === 'skill_off') return result
       // `tool` 这一栏两种写法都有：内部路径直接给技能 id（net.search），
       // 模型那条路给的是工具名（web_search）。账要记到技能上，
       // 所以先按工具名反查一次；查不到再看它本身是不是技能 id（教的技能不走这里）。
@@ -1224,7 +1323,7 @@ export class Runtime {
    * 接上执行器时调一次。通道、生成、沙箱执行器写完后各自注册自己那几个。
    * 注册完，面板和「你会什么」会立刻跟着变 —— 不需要再改判定逻辑。
    */
-  registerTools(names = []) {
+  registerTools(names = [], options = {}) {
     // 判断「新不新」看的是**这个运行时自己的表**，不是全局表。
     // 原因：全局表可能早就被别的实例填过（同一个进程里起两个运行时、或测试里预先注册），
     // 但这一份实例是在那之后才构造的，对它来说这些工具就是刚接上的。
@@ -1233,7 +1332,9 @@ export class Runtime {
     for (const raw of names) {
       const name = String(raw || '').trim()
       if (!name) continue
-      registerToolNames([name]) // 同时登记到全局，将来新起的实例能直接继承
+      // options 一并传全局：internal=true 的那几个要进「内部阶段」名单，
+      // 否则白名单会把它们当成模型工具去卡（见 skill.mjs 的 INTERNAL_TOOLS）
+      registerToolNames([name], options) // 同时登记到全局，将来新起的实例能直接继承
       if (this.impl.has(name)) continue
       this.impl.add(name)
       added.push(name)
@@ -1332,23 +1433,59 @@ export class Runtime {
     return { ...result, message: `改好了，现在叫「${result.skill?.name || id}」` }
   }
 
-  isActive(conversation) {
-    return (this.activeUntil?.get(String(conversation || '')) || 0) > this.now()
+  /**
+   * 这个会话里有没有「接着说」的窗口。
+   *
+   * 窗口是**按人**记的：刚跟 A 聊过，不代表 B 的话也是接话。
+   * 以前这里是 `Map<会话, 到期时间>`，一个人开的窗口会让整个群 3 分钟内
+   * 所有人的消息都带 follow_up 标 —— 面板写「同一个人接着说」，
+   * 实际是「整群都在跟它说」，这是「乱接话」的主因之一。
+   *
+   * `who` 省略时退回旧口径（会话里只要还有任何一个人热着就算），给面板/旧调用用。
+   */
+  isActive(conversation, who) {
+    const map = this.activeUntil?.get(String(conversation || ''))
+    if (!map || !map.size) return false
+    const at = this.now()
+    if (who === undefined || who === null || who === '') {
+      for (const until of map.values()) if (until > at) return true
+      return false
+    }
+    return (map.get(String(who)) || 0) > at
   }
 
-  canFollowUp(conversation) {
+  canFollowUp(conversation, who) {
     const max = Math.max(1, Number(this.config.group?.followUpMaxTurns) || 5)
-    return (this.activeTurns?.get(String(conversation || '')) || 0) < max
+    const map = this.activeTurns?.get(String(conversation || ''))
+    if (!map) return true
+    const person = String(who || '')
+    if (person) return (map.get(person) || 0) < max
+    return [...map.values()].some((turns) => turns < max)
   }
 
-  markActive(conversation, windowMs, reset = false) {
+  markActive(conversation, windowMs, reset = false, who = '') {
     if (!this.activeUntil) this.activeUntil = new Map()
     if (!this.activeTurns) this.activeTurns = new Map()
     const key = String(conversation || '')
-    if (reset) this.activeTurns.set(key, 0)
-    else this.activeTurns.set(key, (this.activeTurns.get(key) || 0) + 1)
+    if (!key) return
+    const at = this.now()
     const seconds = Math.max(10, Number(this.config.group?.followUpSeconds) || 180)
-    this.activeUntil.set(key, this.now() + Math.max(10_000, Number(windowMs) || seconds * 1000))
+    const until = at + Math.max(10_000, Number(windowMs) || seconds * 1000)
+    // 没有具体人时记在 '*' 上：保留旧调用「整会话活跃」的语义，但不冒充某个人。
+    const person = String(who || '*')
+    const untilMap = this.activeUntil.get(key) || new Map()
+    const turnMap = this.activeTurns.get(key) || new Map()
+    // 顺手清掉这个会话里已过期的人，避免长跑只增不减
+    for (const [one, expires] of untilMap) {
+      if (expires <= at) {
+        untilMap.delete(one)
+        turnMap.delete(one)
+      }
+    }
+    untilMap.set(person, until)
+    turnMap.set(person, reset ? 0 : (turnMap.get(person) || 0) + 1)
+    this.activeUntil.set(key, untilMap)
+    this.activeTurns.set(key, turnMap)
   }
 
   /** 当天简报：从事件流直接算，不花模型 token */

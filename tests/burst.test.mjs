@@ -153,6 +153,24 @@ await check('连发：一个人连着发三条 → 只回一次，一次把三�
   assert.match(prompts[0], /说句话呀/, '最后一条的内容也要能看到')
 })
 
+await check('连发合并：后一条里的 @ 不能丢，名字也要带着', async () => {
+  const ctx = open()
+  const timers = manualTimers()
+  const { turn, prompts } = makeTurn(ctx, timers)
+
+  await turn.handle(raw({ text: '在吗', atMe: true }))
+  await turn.handle(raw({
+    text: '老王你也来',
+    atMe: true,
+    payload: { groupId: '555', atOthers: ['30001'], atNames: { 30001: '老王' } },
+  }))
+  timers.flush()
+  await settle(120)
+
+  assert.equal(prompts.length, 1)
+  assert.match(prompts[0], /这条消息还 @ 了：老王（QQ 30001）/, '合并时后一条 @ 的人不能静默消失')
+})
+
 await check('连发：不同的人说的不合并（那是两件事）', async () => {
   const ctx = open()
   const timers = manualTimers()

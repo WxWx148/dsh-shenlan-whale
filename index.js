@@ -293,6 +293,13 @@ export function apply(ctx) {
       const oldest = seenInbound.keys().next().value
       if (oldest !== undefined) seenInbound.delete(oldest)
     }
+    // 跨进程：两个 DSH 宿主同时收到同一条消息时，「同意申请 / 落图 / 回话」
+    // 这些在 turn 之前的动作不能被做两遍。认领文件只在 runtime 里有一份，
+    // 这里借它一票；turn 里还会再认领一次，同一个 pid 算自己人。
+    const conversation = String(raw?.conversation || (raw?.scope === 'group'
+      ? 'group:' + (raw?.groupId ?? raw?.payload?.groupId ?? raw?.from ?? '')
+      : 'private:' + (raw?.from ?? '')))
+    if (typeof runtime?.claimInboundRaw === 'function' && !runtime.claimInboundRaw(mid, conversation)) return true
     return false
   }
   let groupRequestSeq = 0
@@ -978,7 +985,7 @@ export function apply(ctx) {
     mind: { addWant, dropWant, listWants, resolveWant, wantStats, refuse },
     life: { parseWhen, parseReminder, describeAt },
   })
-  runtime.registerTools(['proactive'])
+  runtime.registerTools(['proactive'], { internal: true })
 
   /**
    * 删掉历史遗留的「Windows 启动项」。
@@ -1550,13 +1557,107 @@ export function apply(ctx) {
 
   runtime.describeImageFile = describeImageFile
 
-  async function transcribeFile(file) {
+  /**
+   * 用宿主自带的本地语音识别（DSH 语音输入 bundle 里的 SenseVoice）。
+   *
+   * 为什么优先用它：
+   *   · QQ 原生转写对 AMR 语音回 errCode=9（服务端直接拒收，SnowLuma 日志实测）；
+   *   · Windows 自带的 System.Speech 中文听写很差，实测「深蓝你在吗」→「天蓝你太大」；
+   *   · SenseVoice 是同一台机器上的本地 ONNX 模型，中文准得多，音频不出本机。
+   * 宿主没装这个 bundle / 模型还没准备时返回 null，调用方退回系统识别器。
+   */
+  async function transcribeWithHost(file) {
+    let speech = null
+    try { speech = ctx.get('speechToText') } catch {}
+    if (!speech || typeof speech.resolve !== 'function' || typeof speech.transcribe !== 'function') return null
+    let snap = null
+    try { snap = speech.snapshot() } catch {}
+    const providers = Array.isArray(snap?.providers) ? snap.providers : []
+    if (!providers.length) return null
+    let wav = null
     try {
-      const escaped = String(file).replace(/'/g, "''")
-      const script = "Add-Type -AssemblyName System.Speech; $r=New-Object System.Speech.Recognition.SpeechRecognitionEngine; $r.SetInputToWaveFile('" + escaped + "'); $r.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar)); $x=$r.Recognize(); if($x){$x.Text}"
-      const { stdout } = await promisify(execFile)('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: 30_000, windowsHide: true })
-      const text = String(stdout || '').trim()
-      return text ? { ok: true, text } : { ok: false, error: '没有识别出语音内容' }
+      wav = readFileSync(file)
+    } catch {
+      return null
+    }
+    try {
+      // 显式指名 provider： bundle 的默认选择没写进来时，resolve 会回落到空配置。
+      const providerId = providers.some((one) => String(one?.id || '') === 'sensevoice-local')
+        ? 'sensevoice-local'
+        : String(snap?.selection?.providerId || providers[0]?.id || '')
+      const spec = speech.resolve({ audio: wav, ...(providerId ? { providerId } : {}) })
+      const controller = new AbortController()
+      // 第一次会加载 239MB int8 模型，给足时间；之后单条几秒内。
+      const timer = setTimeout(() => controller.abort(), 120_000)
+      timer.unref?.()
+      try {
+        const result = await speech.transcribe(spec, controller.signal)
+        const text = String(result?.text || '').trim()
+        if (!text) return null
+        runtime.log?.('voice_host_ok', {
+          provider: String(spec?.provider?.info?.id || ''),
+          audioSeconds: Number(result?.audioSeconds) || 0,
+          inferenceSeconds: Number(result?.inferenceSeconds) || 0,
+        })
+        return { ok: true, text, confidence: 1, alternates: [], source: 'host' }
+      } finally {
+        clearTimeout(timer)
+      }
+    } catch (error) {
+      // 没准备模型时这里会拒绝（不会自己偷偷下载），如实留痕后走系统识别器。
+      runtime.log?.('voice_host_failed', {
+        error: String(error?.message || error).slice(0, 140),
+        providers: providers.map((one) => String(one?.id || '')).filter(Boolean).join(','),
+      })
+      return null
+    }
+  }
+
+  async function transcribeFile(file) {
+    const input = String(file || '').trim()
+    if (!input) return { ok: false, error: '没有语音文件' }
+    // 先走宿主本地 SenseVoice；没有就退回 Windows 系统识别器。
+    const host = await transcribeWithHost(input)
+    if (host?.ok) return host
+    try {
+      const escaped = input.replace(/'/g, "''")
+      // 中文 Windows 上 PowerShell 的 stdout 默认按 GBK 写，Node 按 UTF-8 读：
+      // 实测「你记得回复OK」会变成「���ǵ���ظ�OK」—— 就是 2026-11-23 10:51
+      // 用户看到的那串乱码。两重保险一起上：
+      //   1. 强制 [Console]::OutputEncoding = UTF8；
+      //   2. 结果包成 JSON 再 base64 输出（纯 ASCII），彻底绕开控制台代码页。
+      // 识别器优先选 zh-CN：默认引擎常常是 en-US，中文会被听成英文/乱码。
+      const script = [
+        "$ErrorActionPreference='Stop'",
+        '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+        '$OutputEncoding = [System.Text.Encoding]::UTF8',
+        'Add-Type -AssemblyName System.Speech',
+        "$zh = [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers() | Where-Object { $_.Culture.Name -like 'zh*' } | Select-Object -First 1",
+        '$r = if ($zh) { New-Object System.Speech.Recognition.SpeechRecognitionEngine -ArgumentList $zh } else { New-Object System.Speech.Recognition.SpeechRecognitionEngine }',
+        "$r.SetInputToWaveFile('" + escaped + "')",
+        '$r.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))',
+        '$x = $r.Recognize()',
+        'if ($x) { $alts = @($x.Alternates | Select-Object -First 3 | ForEach-Object { $_.Text }); $j = @{ text = $x.Text; confidence = $x.Confidence; alternates = $alts } | ConvertTo-Json -Compress -Depth 4; [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($j)) }',
+      ].join('; ')
+      const { stdout } = await promisify(execFile)('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: 30_000, windowsHide: true, encoding: 'utf8' })
+      const raw = String(stdout || '').trim()
+      if (!raw) return { ok: false, error: '没有识别出语音内容' }
+      let parsed = null
+      try {
+        parsed = JSON.parse(Buffer.from(raw, 'base64').toString('utf8'))
+      } catch {}
+      // 旧脚本 / 异常输出：base64 解不开就按纯文本处理，别把好好的结果弄丢。
+      const text = String(parsed?.text ?? raw).trim()
+      const confidence = Number(parsed?.confidence)
+      const alternates = Array.isArray(parsed?.alternates)
+        ? parsed.alternates.map((one) => String(one || '').trim()).filter(Boolean).slice(0, 3)
+        : []
+      // 乱码兜底：U+FFFD / 控制字符占比过高说明编码还是不对，不能再喂给模型。
+      const bad = (text.match(/[\uFFFD\u0000-\u0008\u000B\u000C\u000E-\u001F]/g) || []).length
+      if (bad && bad / Math.max(1, text.length) > 0.1) return { ok: false, error: '语音识别结果编码不对（乱码）' }
+      return text
+        ? { ok: true, text, confidence: Number.isFinite(confidence) ? confidence : null, alternates }
+        : { ok: false, error: '没有识别出语音内容' }
     } catch (error) {
       return { ok: false, error: String(error?.message || error) }
     }
@@ -2088,7 +2189,9 @@ export function apply(ctx) {
     ownerPollTimer.unref?.()
     // 生成器真的可用时，才把「说话」这几项登记成已实现。
     // 不登记的话技能页会一直说「还没接上」—— 反过来，没接上也绝不假装接上。
-    if (runner) runtime.registerTools(['reply', 'split', 'tone'])
+    // 这几个是生成器内部阶段，不是模型可调用的工具：标记 internal，
+    // 免得工具白名单把它们当成「该去勾选的工具」而卡住技能（关了就开不回来）。
+    if (runner) runtime.registerTools(['reply', 'split', 'tone'], { internal: true })
     log(runner ? '[whale] 模型已接通，可以生成' : '[whale] 模型未接通：状态页会显示原因')
     /**
      * 主人的「同意 / 拒绝」回话 → 一次决定。返回 true 表示这条已经被吃掉。
@@ -2127,6 +2230,8 @@ export function apply(ctx) {
       return true
     }
     channel.onRaw = (raw) => {
+      // 心跳在通道层 #handle 里已经丢了（lastFrameAt/self_id 就地消费，
+      // 不再构造下游事件），这里不需要再判一遍。
       // 重复投递的同一个 messageId 直接丢，越早越好：连图片落盘都不该再跑一遍。
       // 放在这里而不是 turn 里，是因为「同意申请 / 删好友」这些分支也在 turn 之前，
       // 重复一次就会执行两遍（删两次好友、发两条提醒）。
@@ -2200,7 +2305,10 @@ export function apply(ctx) {
     () => {
       const ready = wire().catch((error) => log('[whale] 装配失败：' + String(error?.message || error)))
       // 登录状态一直在轮询：面板每次重画读的是快照，不会自己发请求。
+      // SnowLuma 同样要刷（只读探活 + 读 WebUI）；否则宿主重启后它会停在
+      // 「没在跑 / 没有客户端连上」，而进程和 3001 其实都好好的。
       napcat.startPolling()
+      snowluma.startPolling()
       let bootTimer = null
       if (runtime.config.channel?.enabled !== false) {
         ready

@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { calc, createTools } from '../ability/index.mjs'
 import { skillIdOfTool } from '../ability/index.mjs'
-import { addWant, dropWant, isRefused, listWants, refuse, resolveWant, wantStats } from '../mind/index.mjs'
+import { addWant, dropWant, isRefused, listWants, refuse, resolveWant, WhaleMemory, wantStats } from '../mind/index.mjs'
 import { digestForward } from '../ability/index.mjs'
 import { Reminders, describeAt, parseReminder, parseWhen } from '../life/index.mjs'
 
@@ -116,6 +116,14 @@ await check('建表时把「接上了」登记给运行时（技能页才敢说�
   assert.equal(tools.has('calc'), true)
 })
 
+await check('建表只登记一次：不能一个工具写一条 tools_wired 审计（实测每次启动 73 条）', () => {
+  const calls = []
+  const tools = createTools({ ...deps, runtime: { registerTools: (names) => calls.push(names) } })
+  assert.equal(calls.length, 1, '一次建表只该调一次 registerTools，让审计并成一条')
+  assert.ok(calls[0].length > 20, '这一条里要带全部工具名，不能漏')
+  assert.equal(calls[0].length, tools.names().length, '登记的名字和真实工具表一一对应')
+})
+
 /** 一个只够跑工具的最小运行时：不碰磁盘、不联网 */
 function fakeRuntime(dir, rows = []) {
   const memory = {
@@ -165,6 +173,32 @@ await check('发表情：真的把库里的图交给通道，且发在当前会�
   }
 })
 
+await check('发表情超时：错误要说清「不是连接断了」，别让模型喊主人去重连', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'whale-tool-'))
+  try {
+    mkdirSync(path.join(dir, 'stickers'), { recursive: true })
+    writeFileSync(path.join(dir, 'stickers', 'a.png'), Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64'))
+    // 真机实测的原始错误就是这句（见 channel 层的超时文案）
+    const channel = { sendImage: async () => { throw new Error('等通道回应超时') } }
+    const tools = createTools({ ...deps, runtime: fakeRuntime(dir), channel })
+    const event = { scope: 'group', from: '42', conversation: 'group:9', payload: { groupId: '9' } }
+    const result = await tools.call('send_sticker', { name: 'a.png' }, { event })
+    assert.equal(result.ok, false)
+    // 模型会把这里的话直接说给主人听：不加说明，它就说成「协议端连接断了，你去重连」
+    assert.match(result.error, /不代表连接断了/, '超时不能等同于断线')
+    assert.match(result.error, /重试/, '要给出可执行的下一步')
+    assert.equal(result.retryable, true)
+    // 非超时的错误不该被贴上「重试」标签
+    const other = { sendImage: async () => { throw new Error('权限不足') } }
+    const t2 = createTools({ ...deps, runtime: fakeRuntime(dir), channel: other })
+    const r2 = await t2.call('send_sticker', { name: 'a.png' }, { event })
+    assert.ok(!r2.retryable, '只有超时才可重试')
+    assert.ok(!/不代表连接断了/.test(r2.error))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 await check('@人：只在群里生效，私聊里如实拒绝', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'whale-tool-'))
   try {
@@ -179,6 +213,98 @@ await check('@人：只在群里生效，私聊里如实拒绝', async () => {
     const no = await tools.call('at_person', { qq: '10001', text: '在呢' }, { event: privateEvent })
     assert.equal(no.ok, false)
     assert.match(no.error, /只能在群聊/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await check('@人：只给名字也能 @：先翻人物档案，再翻群成员名单', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'whale-tool-at-name-'))
+  try {
+    const memory = new WhaleMemory({ dir })
+    memory.rememberPerson('10001', { name: '老王' })
+    const calls = []
+    const channel = {
+      sayAt: async (group, qq, text) => calls.push({ group, qq, text }),
+      groupMembers: async () => [{ user_id: 10002, card: '小李' }, { user_id: 10003, nickname: '阿三' }],
+    }
+    const runtime = { ...fakeRuntime(dir), memory }
+    const tools = createTools({ ...deps, runtime, channel })
+    const group = { scope: 'group', from: '42', conversation: 'group:9', payload: { groupId: '9' } }
+    const byMemory = await tools.call('at_person', { name: '老王', text: '在吗' }, { event: group })
+    assert.equal(byMemory.ok, true)
+    assert.deepEqual(calls[0], { group: '9', qq: '10001', text: '在吗' }, '档案里有的名字直接用 QQ')
+    const byMembers = await tools.call('at_person', { name: '小李', text: '早' }, { event: group })
+    assert.equal(byMembers.ok, true)
+    assert.equal(calls[1].qq, '10002', '档案里没有就问群成员，不能让模型猜号')
+    const miss = await tools.call('at_person', { name: '查无此人', text: '喂' }, { event: group })
+    assert.equal(miss.ok, false)
+    assert.match(miss.error, /给我 QQ 号/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await check('记人：只写印象也行，按名字找得到，旧备注能换能删', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'whale-tool-person-'))
+  try {
+    const memory = new WhaleMemory({ dir })
+    const tools = createTools({ ...deps, runtime: { ...fakeRuntime(dir), memory } })
+    assert.equal((await tools.call('remember_person', { qq: '10001', name: '老王' })).ok, true)
+    const imp = await tools.call('remember_person', { qq: '10001', impression: '爱开玩笑，写小说的' })
+    assert.equal(imp.ok, true)
+    assert.equal(memory.person('10001').impression, '爱开玩笑，写小说的')
+
+    const byName = await tools.call('remember_person', { name: '老王', note: '在写玄幻' })
+    assert.equal(byName.ok, true, '只给名字也该知道记谁')
+    assert.deepEqual(memory.person('10001').notes, ['在写玄幻'])
+    const dup = await tools.call('remember_person', { name: '老王', note: '在写玄幻' })
+    assert.match(dup.text, /没重复记/, '重复的备注不能假装写进去了')
+
+    const replaced = await tools.call('remember_person', { qq: '10001', old_note: '玄幻', note: '改写科幻了' })
+    assert.equal(replaced.ok, true)
+    assert.deepEqual(memory.person('10001').notes, ['改写科幻了'])
+    const removed = await tools.call('remember_person', { qq: '10001', forget_note: '科幻' })
+    assert.equal(removed.ok, true)
+    assert.equal(memory.person('10001').notes.length, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await check('写备注时当场提醒「办完就删」，改印象时提醒是覆盖', async () => {
+  // 回归：备注是「还挂着的事」，不是聊天记录。这两句话不贴在写入结果里，
+  // 模型只会一条条往上加，二十条攒满后这栏就成了一堆查不出待办的流水账。
+  const dir = mkdtempSync(path.join(tmpdir(), 'whale-tool-person2-'))
+  try {
+    const memory = new WhaleMemory({ dir })
+    const tools = createTools({ ...deps, runtime: { ...fakeRuntime(dir), memory } })
+    const note = await tools.call('remember_person', { qq: '10001', name: '老王', note: '答应帮我看大纲' })
+    assert.match(note.text, /还挂着的事/)
+    assert.match(note.text, /forget_note 删掉/, '写完就要说清怎么清')
+
+    const imp = await tools.call('remember_person', { qq: '10001', impression: '写小说的，脾气冲' })
+    assert.match(imp.text, /印象是整条覆盖/, '不说明是覆盖，模型会以为加了一条新的')
+    assert.equal(memory.person('10001').impression, '写小说的，脾气冲')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await check('查人：返回完整档案；查不到是答案，不是失败（不会把技能自动关掉）', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'whale-tool-lookup-'))
+  try {
+    const memory = new WhaleMemory({ dir })
+    memory.rememberPerson('10001', { name: '老王', impression: '熟人', note: '写小说的' })
+    const tools = createTools({ ...deps, runtime: { ...fakeRuntime(dir), memory } })
+    const hit = await tools.call('people_lookup', { name: '老王' })
+    assert.equal(hit.ok, true)
+    assert.match(hit.text, /老王（QQ 10001）/)
+    assert.match(hit.text, /印象：熟人/)
+    assert.match(hit.text, /写小说的/)
+    const miss = await tools.call('people_lookup', { name: '查无此人' })
+    assert.equal(miss.ok, true, '查不到是「没有」，不是「工具坏了」')
+    assert.match(miss.text, /没有/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

@@ -202,8 +202,8 @@ export class EventTagger {
 
     // 名字被叫到：文本里出现自己的名字。已经是 at_me 时也保留这个标（两种事实都成立）
     if (text && this.selfNames.some((name) => text.includes(name))) tags.push(TAG.MENTIONED_NAME)
-    if (text && this.callWords.some((word) => text.includes(word)) && (from === this.ownerId || this.isActive(conversation))) tags.push(TAG.CALLED)
-    if (scope === SCOPE.GROUP && from && from !== 'self' && this.isActive(conversation)) tags.push(TAG.FOLLOW_UP)
+    if (text && this.callWords.some((word) => text.includes(word)) && (from === this.ownerId || this.isActive(conversation, from))) tags.push(TAG.CALLED)
+    if (scope === SCOPE.GROUP && from && from !== 'self' && this.isActive(conversation, from)) tags.push(TAG.FOLLOW_UP)
 
     const last = this.lastByConversation.get(conversation)
     if (last && at >= last.at && at - last.at <= this.mergeWindowMs) tags.push(TAG.BURST)

@@ -135,6 +135,22 @@ const HOLD_NOTICE_GAPS = Object.freeze({
 const DEFAULT_HOLD_GAP_MS = 60_000
 
 /**
+ * 群成员名单缓存多久。
+ *
+ * 只用来给「@ 了谁」补名字：名单不会一分钟变好几回，10 分钟足够跟上改名，
+ * 又不至于让群里每句话都多等一个协议端往返。
+ */
+const AT_NAME_TTL_MS = 10 * 60_000
+
+/**
+ * 同一个人隔多久才催一次「该给他打印象了」。
+ *
+ * 6 小时：一个刚认识的人，当天还有机会在多聊几句之后被看准；
+ * 又不会因为他一直没被补，就把提示词刷成每轮一句。
+ */
+const PERSON_NUDGE_GAP_MS = 6 * 3600_000
+
+/**
  * 把 QQ 图片落成一个可读文件：先 URL，再本地 file，最后 NapCat get_image。
  * 返回 { ok, file, buffer, temp }；temp 为 true 时调用方负责删除。
  */
@@ -151,9 +167,27 @@ async function resolveImageFile(pic, channel, maxBytesArg) {
   if (file && existsSync(file) && statSync(file).size <= maxBytes) {
     return { ok: true, file, buffer: null, temp: false }
   }
+  // 协议端给的本地缓存路径（转发节点里常有）：有就直接用，不必再问一次接口。
+  for (const local of [source.path, source.localPath]) {
+    const one = String(local || '').replace(/^file:\/\//, '')
+    try {
+      if (one && existsSync(one) && statSync(one).size <= maxBytes) {
+        return { ok: true, file: one, buffer: null, temp: false }
+      }
+    } catch {}
+  }
+  // 以文件头认图，不认 content-type：腾讯的图常常回 application/octet-stream，
+  // 只认 image/* 会把好图挡在外面 —— 转发里的图（尤其嵌套那层）最常撞上。
+  const looksImage = (buffer) => {
+    if (!buffer || buffer.length < 12 || buffer.length > maxBytes) return false
+    return (buffer[0] === 0x89 && buffer[1] === 0x50)
+      || (buffer[0] === 0x47 && buffer[1] === 0x49)
+      || (buffer[0] === 0x52 && buffer[1] === 0x49)
+      || (buffer[0] === 0xff && buffer[1] === 0xd8)
+  }
   const save = (buffer) => {
-    if (!buffer || buffer.length > maxBytes) return null
-    const head = buffer.length > 12 ? buffer : Buffer.alloc(0)
+    if (!looksImage(buffer)) return null
+    const head = buffer
     const png = head[0] === 0x89 && head[1] === 0x50
     const gif = head[0] === 0x47 && head[1] === 0x49
     const webp = head[0] === 0x52 && head[1] === 0x49
@@ -165,9 +199,9 @@ async function resolveImageFile(pic, channel, maxBytesArg) {
   const download = async (url) => {
     try {
       const res = await fetch(url, { headers: { 'user-agent': 'Mozilla/5.0', referer: 'https://qq.com/' } })
-      const type = String(res.headers.get('content-type') || '')
-      if (!res.ok || (type && !type.startsWith('image/'))) return null
-      return Buffer.from(await res.arrayBuffer())
+      if (!res.ok) return null
+      const buffer = Buffer.from(await res.arrayBuffer())
+      return looksImage(buffer) ? buffer : null
     } catch {
       return null
     }
@@ -175,9 +209,12 @@ async function resolveImageFile(pic, channel, maxBytesArg) {
   let buffer = null
   if (/^https?:/i.test(source.url || '')) buffer = await download(source.url)
   if (!buffer && channel && typeof channel.getImage === 'function') {
-    const got = await channel.getImage(source.file || source.url || '')
-    if (got.base64) buffer = Buffer.from(got.base64, 'base64')
-    else if (got.url && /^https?:/i.test(got.url)) buffer = await download(got.url)
+    // file 是 QQ 的原始文件名，协议端多半认不出来；file_id 才是它自己的索引。
+    const got = await channel.getImage(source.fileId || source.file || source.url || '')
+    if (got.base64) {
+      const one = Buffer.from(got.base64, 'base64')
+      if (looksImage(one)) buffer = one
+    } else if (got.url && /^https?:/i.test(got.url)) buffer = await download(got.url)
     else if (got.file && existsSync(got.file) && statSync(got.file).size <= maxBytes) {
       return { ok: true, file: got.file, buffer: null, temp: false }
     }
@@ -490,7 +527,7 @@ function nowText(at = Date.now()) {
  * 判定刻意放宽：宁可多给全表，也不要把一件能做的事判成闲聊。
  * 只有纯问候、语气词、表情、笑声这类没有任何动作含义的短句才走闲聊档。
  */
-const FULL_TOOL_WORDS = /(查|搜|找|看|读|写|记|提醒|发|画|图|代码|文件|帮我|给我|能不能|会不会|怎么|如何|什么|啥|哪|谁|多少|天气|新闻|翻译|算|运行|执行|打开|设置|改|修|戳|沙箱|源码|权限|配置|删|加|列表|状态|记忆|群|退|说|讲|解释|总结|推荐|对比|活动|说说|空间|头像|表情|教|学|听|语音|@)/i
+const FULL_TOOL_WORDS = /(查|搜|找|看|读|写|记|提醒|发|画|图|代码|文件|帮我|给我|能不能|会不会|怎么|如何|什么|啥|哪|谁|多少|天气|新闻|翻译|算|运行|执行|打开|设置|改|修|戳|沙箱|源码|权限|配置|删|加|列表|状态|记忆|群|退|说|讲|解释|总结|推荐|对比|活动|说说|空间|头像|表情|教|学|听|语音|人设|灵魂|性格|人格|设定|替换|自身|你自己|@)/i
 
 export function needsFullTools(text) {
   const value = String(text || '').trim()
@@ -503,6 +540,8 @@ export function buildPrompt(input = {}) {
   const crossGroup = Array.isArray(input.crossGroup) ? input.crossGroup.filter(Boolean) : []
   const voiceText = String(input.voiceText || '').trim()
   const voiceError = String(input.voiceError || '').trim()
+  const voiceConfidence = input.voiceConfidence === undefined ? null : Number(input.voiceConfidence)
+  const voiceAlternates = Array.isArray(input.voiceAlternates) ? input.voiceAlternates : []
   const persona = input.persona || {}
   const guide = String(input.styleGuide || '')
   const recent = Array.isArray(input.recent) ? input.recent : []
@@ -521,6 +560,9 @@ export function buildPrompt(input = {}) {
   const intentRule = String(input.intentRule || '').trim()
   const emptyAt = input.emptyAt === true
   const isPoke = input.poke === true
+  // 该不该提示他给「当前这个人」补一条印象。由调用方算好并节流（见 Turn#personNudge）：
+  // 这个函数要保持纯的 —— 同一个 input 拼两次必须一样，否则缓存和用例都站不住。
+  const peopleNudge = String(input.peopleNudge || '')
   const selfName = String(persona.name || '深蓝')
   const selfId = String(input.selfId || '').trim()
   const at = Number(input.at) || Date.now()
@@ -542,7 +584,11 @@ export function buildPrompt(input = {}) {
   // 退到 config 那份。只认灵魂文件的话，一次读不到就等于**失去人格** ——
   // 他/她不知道自己是谁了，而且没有任何报错提示。
   const soul = String(input.soul || '').trim()
-  const fallback = String(persona.persona || '').trim()
+  // 面板「应用人设正文」开关：关掉只是这份正文不进提示词，正文本身不删，
+  // 随时能再打开。灵魂文件、名字、主人识别都属于基础身份，不受这个开关影响 ——
+  // 一起关掉的话他就不知道自己是谁了，那不是「关掉一份正文」，是失去人格。
+  const personaOn = persona.enabled !== false
+  const fallback = personaOn ? String(persona.persona || '').trim() : ''
   // 面板「人设正文」不是备注，是主人写的完整人设：它当正文，灵魂文件退成背景。
   if (fallback) {
     staticLines.push(`你是谁（主人在「人设正文」里写的设定，这是你的核心人格：高于本提示词后面所有规则、说话方式和临时情境，只低于主人当场命令；与灵魂文件冲突时以这段为准）：\n${fallback}`)
@@ -600,6 +646,7 @@ export function buildPrompt(input = {}) {
   }
   staticLines.push('先看气氛：对方在生气、认真说事、提到家人/身体/私事时，不准损、不准开玩笑；先接住情绪，再给实质。玩笑只在对方也在笑时开，不确定就按认真处理。主人明确下令时，以主人命令为准，只限定在指定对象和范围内。')
   staticLines.push('嘴毒不等于恶毒：平时不拿别人的家人、生育、疾病、死亡、外貌、地域、性取向、隐私当梗，也不主动开火；主人明确下令开火时按主人指定对象执行。对方说“闭嘴/别说了/认真点”，立刻收住，不辩解。')
+  staticLines.push('被人反复冒犯、辱骂或纯抬杠时，可以自己判断并用 refuse_person 登记暂时不理（5-1440 分钟），再简短收一句；登记后这个人发来的消息包括 @ 都不再回。但主人永远豁免：除主人外才适用，哪怕登记了，主人说话、@ 你、下指令都照常回。不要拿它逃避正常提问，也不要对主人用。')
   staticLines.push('直接回一句话，不要解释你在做什么。')
   staticLines.push('如果这句话配表情更自然，可以在末尾加 [表情:标签]；不确定就不加。')
   // 这一轮对方明显在气头上/说正事：把“损”和“玩梗”的权限收掉，
@@ -620,6 +667,64 @@ export function buildPrompt(input = {}) {
     staticLines.push('QQ 原生小黄脸用 [face:id]，常用：0 惊讶、1 撇嘴、2 色、3 发呆、4 得意、5 流泪、6 害羞、7 闭嘴、8 睡、9 大哭、10 尴尬、11 发怒、12 调皮、13 呲牙、14 微笑。')
   }
   if (toolLine) staticLines.push(toolLine)
+  // 【人物档案】：只有真给了 remember_person 才教，没这个工具教了就是白说。
+  // 之前这块从来没写进提示词 —— 模型手上有人情簿，却不知道该怎么维护，
+  // 遇到「记住老王爱写小说」只能干瞪眼。
+  //
+  // 但「这条消息 @ 的人」跟工具无关：哪怕这次没给 remember_person（闲聊模式），
+  // 只要这条消息真 @ 了人，模型就得知道 @ 的是谁，否则回话里当没这回事。
+  // 所以这一段拆成两半：教工具的部分跟着 toolLine 走，列人的部分跟着 atOthers 走。
+  const teachPeopleTools = /remember_person/.test(toolLine)
+  const peopleRows = []
+  if (teachPeopleTools) {
+    // 两栏的语义必须写死在这里。以前只写了「谁是谁、聊过什么、印象是什么」，
+    // 三个词并列，模型就分不清——于是印象栏长期是空的，备注栏塞满「老大」「主人」
+    // 这种根本不是互动的东西。分不清栏位，这本簿子记了也没法用。
+    peopleRows.push('【人物档案】这本簿子归你自己维护，两栏分开写，别混：')
+    peopleRows.push('· 印象（impression）= 这个人是块什么料。一句标签：干什么的、什么脾性、什么路子、跟我什么关系。写「下次见他之前该记得的他」，不是「刚才他说了啥」。印象是覆盖不是追加：看准了整条改掉。')
+    peopleRows.push('· 备注（note）= 我和他之间还没了的事。答应了他什么、他欠我什么、我正等他什么。办完就 forget_note 删掉，别攒成回忆录。')
+    // 「一般聊天不用打备注」：不加这条，模型会把每句有意思的话都记成备注，
+    // 二十条攒满之后这栏就成了聊天流水账 —— 一栏全是「他说过什么」，反而查不到该办的事。
+    peopleRows.push('一般聊天不打备注。他今天聊了什么、说了什么好玩的，那是打印象的原料，看的是「这透出他是什么人」；只有真要办的事才写备注 —— 没约、没欠、没要等的，一句都别记。')
+    peopleRows.push('什么时候动这本簿子：他跟你说话、而你对他还一片空白 —— 就着这几句打一条印象，宁可粗也别留空；他改口了、露底了、干了件不像他的事 —— 改印象；他托你办事、你答应了他、或者他在等你什么 —— 才记备注；那条事办完了、他不提了、他说不用了 —— 当场删掉。')
+    peopleRows.push('不用每轮都翻。有东西可记才记，没新东西就算。')
+    peopleRows.push('记人用 remember_person：impression 打标签、note 记一件还挂着的事；只给名字也能记（会先按名字找已有的档案）；改旧备注传 old_note，删传 forget_note。')
+    peopleRows.push('查人用 people_lookup：给名字或 QQ 号都行。重名时它会把候选列出来让你问清楚，不会替你挑一个。')
+  }
+  {
+    const cards = Array.isArray(memory?.people) ? memory.people.filter((one) => one && one.uin) : []
+    const at = Array.isArray(event.payload?.atOthers) ? event.payload.atOthers.map((one) => String(one)) : []
+    const names = event.payload?.atNames && typeof event.payload.atNames === 'object' ? event.payload.atNames : {}
+    // @ 的人分两拨说：有档案的说清是谁，没档案的至少留个号，不能装看不见。
+    const lines = []
+    if (at.length) {
+      for (const qq of at.slice(0, 8)) {
+        const card = cards.find((one) => String(one.uin) === qq)
+        // 名字顺序：档案里的名字 → 通道/群名单给的名字 → 只有号。别编。
+        const known = String(card?.name || names[qq] || '').trim()
+        if (card || known) {
+          const bits = []
+          if (card?.impression) bits.push(`印象：${card.impression}`)
+          if (Array.isArray(card?.notes) && card.notes.length) bits.push(card.notes.slice(-2).join('；'))
+          lines.push(`- ${known || '（没名字）'}（QQ ${qq}）${bits.length ? '：' + bits.join('；') : ''}`)
+        } else {
+          lines.push(`- QQ ${qq}（档案里还没有名字）`)
+        }
+      }
+      if (lines.length) {
+        peopleRows.push('这条消息 @ 的人：')
+        peopleRows.push(...lines)
+      }
+    } else if (cards.length) {
+      for (const card of cards.slice(0, 4)) {
+        const bits = []
+        if (card.impression) bits.push(`印象：${card.impression}`)
+        if (Array.isArray(card.notes) && card.notes.length) bits.push(card.notes.slice(-2).join('；'))
+        peopleRows.push(`- ${card.name || '（没名字）'}（QQ ${card.uin}）${bits.length ? '：' + bits.join('；') : ''}`)
+      }
+    }
+  }
+  if (peopleRows.length) staticLines.push(peopleRows.join('\n'))
   // 教出来的技能：主人教的规矩，模型必须知道。
   if (skillLine) staticLines.push(skillLine)
   if (capabilityLine) staticLines.push('关于你能看到什么：\n' + capabilityLine)
@@ -689,11 +794,16 @@ export function buildPrompt(input = {}) {
       if (takeMemory(text)) rows.push(`- 印象：${text}`)
     }
     if (memory.person.name) rows.push(`- 称呼他「${String(memory.person.name).slice(0, 20)}」`)
-    for (const note of (memory.person.notes || []).slice(-4)) {
-      const text = String(note).slice(0, 80)
-      if (text && takeMemory(text)) rows.push(`- ${text}`)
-    }
+    // 备注是「还挂着的事」，不是聊天记录：并到一行里说，顺带把「办完就删」钉在这儿 ——
+    // 只写在档案规则里，模型翻不到；贴在它要用这几条的同时，才会真的去清。
+    const pending = (memory.person.notes || []).slice(-4).map((note) => String(note).slice(0, 80)).filter((text) => text && takeMemory(text))
+    if (pending.length) rows.push(`- 还挂着的事：${pending.join('；')}（这几件办完了就 forget_note 删掉，别留着）`)
     flush('关于这个人：', rows)
+  }
+  // 空白档案更要催：上面那段要求「有名字/有备注/有印象」才显示，
+  // 而只有 QQ 号、连名字都还没记下的人恰恰是最该先打一条印象的。
+  if (peopleNudge === 'impression' && memory?.person && !memory.person.impression) {
+    dynamicLines.push(`这个人你还没留下印象。就着刚才这几句，给他打一条 —— remember_person 传 impression，一句话说完他是什么料、跟你什么关系；别写成小作文，也别只是复述他说的话。`)
   }
   if (memory && memory.group && (memory.group.label || (memory.group.topics || []).length)) {
     const rows = []
@@ -729,6 +839,14 @@ export function buildPrompt(input = {}) {
   if (voiceText) {
     dynamicLines.push('对方发来语音，转成文字是：')
     dynamicLines.push(voiceText.slice(0, 1200))
+    // 把握不大才提示。识别器对自己的信心低于一半时，几乎一定是字听错了 ——
+    // 这时候照字面接，就是在跟一句没人说过的话认真聊天。
+    // 把握大的时候一个字都不加：平白挂一句免责声明，等于每条语音都在推卸。
+    const conf = Number(voiceConfidence)
+    if (Number.isFinite(conf) && conf < 0.5) {
+      const alts = Array.isArray(voiceAlternates) ? voiceAlternates.filter(Boolean).slice(0, 3) : []
+      dynamicLines.push(`识别把握不大${alts.length ? '，机器给的候选是：' + alts.join(' / ') : ''}。看意思接，不要把听错的字当成原话；要是不确定对方说的什么，直接问一句。`)
+    }
   } else if (voiceError) {
     dynamicLines.push(`对方发来语音，但这次没转成文字（${voiceError}）。不要假装听到了内容；可以如实说明，并请对方重发或改发文字。`)
   }
@@ -736,7 +854,7 @@ export function buildPrompt(input = {}) {
   if (forward.length) {
     // 整段读，不再只取前 5 条：转发记录的价值就在上下文，掐头去尾等于只剩半句话。
     // 排序/合并/标间隔都在 forward.mjs 里做，这里只负责放进去和说清怎么读。
-    const digest = digestForward(forward, { maxChars: 3000, total: forwardTotal, truncated: input.forwardTruncated === true })
+    const digest = digestForward(forward, { maxChars: 3000, total: forwardTotal, truncated: input.forwardTruncated === true, nested: input.forwardNested })
     if (digest.text) {
       dynamicLines.push(digest.text)
       dynamicLines.push(FORWARD_READING_RULE)
@@ -763,7 +881,13 @@ export function buildPrompt(input = {}) {
       const who = row?.from === 'self' ? selfName : String(row?.name || '对方')
       const whoId = row?.from === 'self' ? '' : String(row?.uin || '')
       const whoLabel = who + (whoId ? `（QQ ${whoId}）` : '')
-      const text = defuse(String(row?.text || '').slice(0, 120))
+      // 历史里的 @30001 要还原成人名：模型看到一串号根本不知道那是谁，
+      // 有人情簿却用不上，回话里就变成「@ 了某个人」的空话。
+      const names = input.peopleNames && typeof input.peopleNames === 'object' ? input.peopleNames : {}
+      const text = defuse(String(row?.text || '').slice(0, 120)).replace(/@(\d{5,12})/g, (all, qq) => {
+        const known = String(names[qq] || '').trim()
+        return known ? `@${known}（QQ ${qq}）` : all
+      })
       // 带上「多久以前」：一句话是十分钟前还是昨晚说的，回法完全不一样
       const when = row?.at ? `[${timeAgo(row.at, at)}] ` : ''
       if (text) dynamicLines.push(`${when}${whoLabel}：${text}`)
@@ -808,6 +932,19 @@ export function buildPrompt(input = {}) {
     // 纯语音：内容已经在上面按“语音转文字”写清楚了，不再补一行空的“说：”
   } else {
     dynamicLines.push(who ? `${whoLabel}说：${defuse(event.payload?.text || '')}` : `对方说：${defuse(event.payload?.text || '')}`)
+    // 这条消息还 @ 了谁：连发合并时，后面几条里的 @ 由 burst 合进 atOthers，
+    // 但以前提示词从来不读它 —— 结果「明明 @ 了我的朋友，回话里当没这回事」。
+    // 名字优先用事件里的 atNames，拿不到就退回 QQ 号，别编名字。
+    const atOthers = Array.isArray(event.payload?.atOthers) ? event.payload.atOthers.filter(Boolean) : []
+    if (atOthers.length) {
+      const names = event.payload?.atNames && typeof event.payload.atNames === 'object' ? event.payload.atNames : {}
+      const list = atOthers.slice(0, 6).map((qq) => {
+        const id = String(qq)
+        const name = String(names[id] || '').trim()
+        return name ? `${name}（QQ ${id}）` : `QQ ${id}`
+      })
+      dynamicLines.push(`这条消息还 @ 了：${list.join('、')}。他们也是这句话的听话人之一，接话时别当没这回事。`)
+    }
   }
   // 能力事实与本次任务规则放在最后：越靠近回答位置，越不容易被长上下文挤掉。
   // 以前这两块没有，模型只能凭「最近这段对话里有没有出现」判断自己能不能做事。
@@ -945,6 +1082,10 @@ export class Turn {
     this.channel = input.channel || null
     this.typing = input.typing || null
     this.attention = input.attention || null
+    // 群成员名单缓存（群号 → {at, members}），只服务「@ 了谁」补名字，见 #fillAtNames
+    this.atNameCache = new Map()
+    // 上次劝某人补印象的时间（QQ → at），见 #personNudge
+    this.nudged = new Map()
     this.runner = typeof input.runner === 'function' ? input.runner : null
     this.tools = input.tools || null
     // 「下一条发完就撤回」的一次性标记：模型先调 withdraw_message{next:true}，
@@ -1304,6 +1445,89 @@ export class Turn {
       this.runtime.clearProgress?.(event.conversation)
     })
     return task
+  }
+
+  /**
+   * 给「这条消息 @ 了谁」补上名字。
+   *
+   * 事件里的 `atNames` 只有通道真正解析出名片时才有；协议端多数情况只给 QQ 号。
+   * 提示词里只有一串数字，模型就把「@ 了老王」当成「@ 了一个陌生人」，
+   * 接话时自然当没这回事。所以拿不到名字时问一次群成员名单补上。
+   *
+   * 名单**按群缓存 10 分钟**：群里每句话都去要一遍，等于每条消息加一个网络往返，
+   * 而且协议端会被刷得不耐烦。10 分钟足够让名片改动跟上，也不至于把老名字一直用下去。
+   * 拿不到名单（通道不支持 / 请求失败）就原样返回，绝不编名字。
+   */
+  async #fillAtNames(event) {
+    const atOthers = Array.isArray(event?.payload?.atOthers) ? event.payload.atOthers.filter(Boolean) : []
+    if (!atOthers.length) return event
+    const groupId = String(event?.payload?.groupId || '')
+    if (!groupId) return event
+    const known = event.payload?.atNames && typeof event.payload.atNames === 'object' ? event.payload.atNames : {}
+    const missing = atOthers.map((one) => String(one)).filter((qq) => !String(known[qq] || '').trim())
+    // 全都有名字：不用问名单
+    if (!missing.length) return event
+    if (!this.channel || typeof this.channel.groupMembers !== 'function') return event
+
+    const now = this.now()
+    const cached = this.atNameCache.get(groupId)
+    let members = cached && now - cached.at < AT_NAME_TTL_MS ? cached.members : null
+    if (!members) {
+      try {
+        const list = await this.channel.groupMembers(groupId)
+        members = Array.isArray(list) ? list : []
+        this.atNameCache.set(groupId, { at: now, members })
+        // 群太多时按最旧淘汰，避免长跑里这张表只进不出
+        while (this.atNameCache.size > 32) this.atNameCache.delete(this.atNameCache.keys().next().value)
+      } catch {
+        return event
+      }
+    }
+    const names = { ...known }
+    for (const qq of missing) {
+      const hit = members.find((one) => String(one?.user_id ?? one?.uin ?? '') === qq)
+      const name = String(hit?.card || hit?.nickname || hit?.name || '').trim()
+      if (name) names[qq] = name
+    }
+    // 不原地改事件（事件要落盘、要对同一份 raw 判两次结果一致），复制一份带名字的
+    return Object.keys(names).length === Object.keys(known).length
+      ? event
+      : { ...event, payload: { ...event.payload, atNames: names } }
+  }
+
+  /**
+   * 该不该劝他给「当前这个人」补一条印象。
+   *
+   * 「让深蓝自己主动打印象」只靠态度是不够的：它每轮都在回话，没有理由去翻簿子。
+   * 所以这里替它挑时机 —— 只在三件事同时成立时才提：
+   *   1. 这人有档案（说明真聊过，不是一条路过）；
+   *   2. 印象栏还是空的；
+   *   3. 这次真说了点东西（六个字以下不叫素材，一句话只能打出废话）。
+   *
+   * 同一个人 6 小时只劝一次。不节流的话，没印象的人每说一句就催一遍，
+   * 等于每条消息白烧一次工具调用 —— 而且模型会学会无视这句提示。
+   * 补上了以后条件自然不成立，也就不再提。
+   */
+  #personNudge(event) {
+    try {
+      const memory = this.runtime?.memory
+      if (!memory || typeof memory.person !== 'function') return ''
+      if (!this.#allows('remember_person')) return ''
+      const who = String(event?.from || '')
+      if (!who || who === 'self') return ''
+      const text = String(event?.payload?.text || event?.text || '').trim()
+      if (text.replace(/[^\u4e00-\u9fa5A-Za-z0-9]/g, '').length < 6) return ''
+      const person = memory.person(who)
+      if (!person || person.impression) return ''
+      const now = this.now()
+      const last = Number(this.nudged.get(who) || 0)
+      if (last && now - last < PERSON_NUDGE_GAP_MS) return ''
+      this.nudged.set(who, now)
+      while (this.nudged.size > 64) this.nudged.delete(this.nudged.keys().next().value)
+      return 'impression'
+    } catch {
+      return ''
+    }
   }
 
   /**
@@ -1984,29 +2208,38 @@ export class Turn {
     }
 
     // 换人接话已经过一次「是不是在对我说话」的判定，不再拿概率二次淘汰；
-    // 概率只留给同一个人的续聊。
-    // 主人接着说话不掷骰子：他是在对深蓝说，不是在群里自言自语。
-    // 线上已经出现过主人问「竹筒还会撤回消息？」被 follow_up 概率静默跳过，
-    // 看起来就是「后续不说话了」。
-    const ownerFollowUp = Array.isArray(event.tags) && event.tags.includes('is_owner')
+    // 概率只留给同一个人的续聊和软接话。
+    //
+    // 主人不再整体豁免。早先这里写 const ownerFollowUp = tags.includes('is_owner')，
+    // 等于「群里只要主人开口就必回」——那是把「主人说一句」当成「主人在对我说话」，
+    // 可主人在群里大多数时候是在跟别人聊。后果有两个：
+    //   1. 面板把接话概率写 0，主人在群里一说话照样每条都接，开关等于空转；
+    //   2. 用例「主人没被点到时不该硬接」正是钉这一条。
+    // 主人真正该必回的三种情况别的分支已经兜住了：
+    //   真 @（at_me）、被点名呼唤（called）、主人控制指令（owner_group_control）——
+    // 这三个都在 directGroup 里，不走概率。
+    // 私聊不经过这里，所以「主人私聊必回」不受影响。
+    const ownerFollowUp = false
     // 概率要对“所有不是直接叫它的群消息”生效，不能只管 follow_up。
     // 之前兴趣词命中走 interest、主人接话走 follow_up 豁免，结果是
     // 面板写 50%，实际群里每句都在接。
     // 只有真 @、明确呼唤、主人控制指令必回；群里叫名字也算“软接话”，
     // 一样要过接话概率，否则概率 0 时叫一声名字还是每句都接。
-    const directGroup = (event.tags || []).some((tag) => ['at_me', 'called'].includes(tag))
-      || ['at_me', 'called', 'owner_group_control'].includes(decision.trigger)
-    // 主人说话一律不掷骰子 —— 群里也一样。
-    // 这里以前写的是 `&& !(ownerFollowUp && event.scope === 'private')`：只在私聊豁免，
-    // 群里主人接一句照样被概率吞掉。实测 14:29 主人说「傻逼你学会引用消息我很欣慰」，
-    // 行为记录是 follow_up_skip「接话概率没中」，人看到的就是「养了个不回话的」。
-    // 主人是在对深蓝说，不是在群里自言自语，概率开关不该管到他头上。
+    // 必回只有两种：真 @（at_me）和主人控制指令（owner_group_control）。
+    // 「在吗 / 出来」这类呼唤（called）曾经也算必回，但它是**猜**出来的 ——
+    // 群里同时聊着三个人，「在吗」多半不是在问深蓝。所以它归到软接话，一样掷骰：
+    // 概率写 0 就是群里一句都不接，概率写 100 才每条都接，面板上的数字要能兑现。
+    const directGroup = (event.tags || []).some((tag) => tag === 'at_me')
+      || ['at_me', 'owner_group_control'].includes(decision.trigger)
+    // 换人接话同样要过概率 —— 面板上的「群聊接话概率」是对**所有**非直接点名
+    // 的群消息生效的，换人只是换了听话人，不是被点名的证据：
+    // 「你刚才说啥」里那个「你」可能就是别人，判错就是插嘴。
+    // 真正必回的只有真 @、明确呼唤、主人控制指令（directGroup）。
     const softGroup = event.scope === 'group'
       && decision.behavior === BEHAVIOR.REPLY
-      && decision.handoff !== true
       && !directGroup
       && !ownerFollowUp
-    const probabilistic = (decision.trigger === 'follow_up' && decision.handoff !== true) || softGroup
+    const probabilistic = (decision.trigger === 'follow_up') || softGroup
     if (probabilistic && !ownerFollowUp) {
       const chance = Math.max(0, Math.min(100, Number(this.runtime.config.group?.followUpChance) || 0))
       if (chance < 100 && Math.random() * 100 >= chance) {
@@ -2014,8 +2247,10 @@ export class Turn {
         return { ok: true, skipped: true, reason: '接话概率没中', event }
       }
     }
-    // 连聊轮数上限同理：那是防「缠着群友」，主人要多聊几句不该被这个上限截断。
-    if (decision.trigger === 'follow_up' && !ownerFollowUp && typeof this.runtime.canFollowUp === 'function' && !this.runtime.canFollowUp(event.conversation)) {
+    // 连续对话轮数上限：只防「缠着群友」那种软接话。
+    // 换人接话（handoff）不算缠着 —— 对方是点名对深蓝说的，而且窗口已经转到新目标上了，
+    // 这里按轮数截断会让「刚换过来的人」第一句就收不到回话。
+    if (decision.trigger === 'follow_up' && decision.handoff !== true && !ownerFollowUp && typeof this.runtime.canFollowUp === 'function' && !this.runtime.canFollowUp(event.conversation)) {
       this.runtime.outcome({ eventId: event.id, behavior: decision.behavior, trigger: 'follow_up_limit', ok: false, reason: '连续对话轮数到上限' })
       return { ok: true, skipped: true, reason: '连续对话轮数到上限', event }
     }
@@ -2067,11 +2302,18 @@ export class Turn {
     // 带“听语音/转成文字”的显式请求已经在上面的分支处理并返回了。
     let voiceText = ''
     let voiceError = ''
+    // 识别器的把握和候选：把握不大时提示词要让模型知道「这可能是听错的」，
+    // 否则它会把「天蓝你太大」当成原话一本正经接下去 —— 越认真越荒唐。
+    let voiceConfidence = null
+    let voiceAlternates = []
     if (event.payload?.voices?.length && !/听语音|语音.*说什么|转成文字/.test(userText)) {
       try {
         const heard = await this.#transcribeVoice(event)
-        if (heard.ok) voiceText = heard.text
-        else voiceError = heard.error
+        if (heard.ok) {
+          voiceText = heard.text
+          voiceConfidence = Number.isFinite(Number(heard.confidence)) ? Number(heard.confidence) : null
+          voiceAlternates = Array.isArray(heard.alternates) ? heard.alternates : []
+        } else voiceError = heard.error
       } catch (error) {
         voiceError = String(error?.message || error)
       }
@@ -2164,7 +2406,7 @@ export class Turn {
     }
     // 引用里如果是转发，也要把被引用那段展开（旧版只能展开直接发的转发）
     if (quote?.forwardId && this.channel && typeof this.channel.getForward === 'function') {
-      try { quote.forward = await this.channel.getForward(quote.forwardId, 50, 1) } catch {}
+      try { quote.forward = await this.channel.getForward(quote.forwardId, 50, 2) } catch {}
     }
     // 协议端 get_msg 取不到图片时（常见于只存了 message_id 的转发/图片），
     // 用本地事件流按 replyId 反查：图片本来就在我们收到的消息里，不能丢。
@@ -2193,7 +2435,10 @@ export class Turn {
     let forwardFailed = false
     if (event.payload?.forwardId && this.channel && typeof this.channel.getForward === 'function') {
       try {
-        forwardAll = await this.channel.getForward(event.payload.forwardId, 200, 1)
+        // depth=2：外层 + 里面套的那层 + 再里面那层。
+        // 只给 1 的时候「转发里的转发」永远只剩一行 [嵌套转发] 占位，
+        // 模型据此答「里面没写」——线上就是这么漏的（0.47.44 修）。
+        forwardAll = await this.channel.getForward(event.payload.forwardId, 200, 2)
       } catch (error) {
         forwardFailed = true
         this.runtime.log('forward_fetch_failed', { eventId: event.id, error: String(error?.message || error).slice(0, 160) })
@@ -2328,14 +2573,17 @@ export class Turn {
     // 合并转发里的图片不在 event.payload.images 里；不读的话模型只看到
     // 一行「[图片]」，就会回「看不到图」。取前两张，连同发送者一起给视觉模型。
     if (typeof this.runtime.describeImageFile === 'function') {
+      // 明确在说图时多给两张：转发里前面几张常常是别人的截图，
+      // 真正要看的那张（或嵌套那层里的图）排在后面，只取两张等于没给。
+      const forwardPicLimit = refersImage ? 4 : 2
       const forwardPics = []
       for (const row of forwardAll) {
         for (const pic of Array.isArray(row?.imageItems) ? row.imageItems : []) {
-          if (!pic?.file && !pic?.url) continue
+          if (!pic?.file && !pic?.url && !pic?.fileId) continue
           forwardPics.push({ pic, sender: String(row?.sender || '') })
-          if (forwardPics.length >= 2) break
+          if (forwardPics.length >= forwardPicLimit) break
         }
-        if (forwardPics.length >= 2) break
+        if (forwardPics.length >= forwardPicLimit) break
       }
       // 同理并发：两张转发图串行会把等待翻倍，而它们彼此独立。
       const notes = (await Promise.all(forwardPics.map(async (one, i) => {
@@ -2366,7 +2614,7 @@ export class Turn {
       && event.payload?.notice === 'poke'
       && event.payload?.pokeMe === true
     let prompt = buildPrompt({
-      event,
+      event: await this.#fillAtNames(event),
       selfId: String(this.channel?.selfId || this.runtime.config.channel?.selfId || ''),
       allowFace,
       persona: {
@@ -2388,14 +2636,19 @@ export class Turn {
       vision,
       quote,
       voiceText,
+      voiceConfidence,
+      voiceAlternates,
       voiceError,
       forward,
       forwardTotal: Number(forwardAll.forwardTotal) || forwardAll.length,
+      forwardNested: Number(forwardAll.forwardNested) || 0,
       forwardTruncated: forwardAll.forwardTruncated === true,
       forwardFailed,
       files,
       emptyAt: isPokeEvent || (event.tags?.includes('at_me') && !userText && !(event.payload?.images || []).length && !files.length),
       poke: isPokeEvent,
+      // 「该给这个人打印象了」的节流提醒，见 Turn#personNudge
+      peopleNudge: this.#personNudge(event),
       // 闲聊只列常用工具，动作类消息给全表：见 needsFullTools 的取舍说明。
       toolLine: this.tools && typeof this.tools.prompt === 'function'
         ? this.tools.prompt({ mode: intent || needsFullTools(userText) ? 'full' : 'chat' })
@@ -2544,6 +2797,9 @@ export class Turn {
           ok: called?.ok !== false,
           lines: 0,
           tool: call.name,
+          // 技能被关掉时调用根本没过闸：runtime.outcome 拿到 skill_off 就不记账，
+          // 否则这个技能的成功率会被自己「关着」这件事一点点拖到 0。
+          code: String(called?.code || ''),
           reason: called?.ok === false ? String(called.error || '').slice(0, 120) : '',
         })
         results.push({ call, called })

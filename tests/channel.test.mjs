@@ -64,6 +64,16 @@ await check('@我：认出 atMe，但不把 @ 文本当成正文', () => {
   assert.equal(raw.text, '帮我看看')
 })
 
+await check('@别人：号码进 atOthers，协议端给了名字就一起留下', () => {
+  const raw = toRaw(groupMsg({ message: [
+    { type: 'at', data: { qq: '30001', name: '老王' } },
+    { type: 'text', data: { text: ' 你看这个' } },
+  ] }), { selfId: SELF })
+  assert.deepEqual(raw.payload.atOthers, ['30001'])
+  assert.equal(raw.payload.atNames['30001'], '老王', '有名字就存下来，上层能少问一次群成员')
+  assert.equal(raw.text, '你看这个', '正文仍然不把 @ 当文字')
+})
+
 await check('@全体：不算 @我（这两个必须分开，否则等于每次都被叫到）', () => {
   const raw = toRaw(groupMsg({ message: [
     { type: 'at', data: { qq: 'all' } },
@@ -335,6 +345,23 @@ await check('收到消息事件会交给 onRaw；自己发的不交', () => {
   socket.emit('message', groupMsg({ user_id: Number(SELF) }))
   assert.equal(got.length, 1)
   assert.equal(got[0].text, '在吗')
+})
+
+await check('心跳就地消费：不交给 onRaw、不进事件账本，但在线判据照旧', () => {
+  const socket = fakeSocket()
+  const channel = new OneBotChannel({
+    config: { channel: { enabled: true, wsUrl: 'ws://127.0.0.1:3001' } },
+    open: () => socket,
+  })
+  const got = []
+  channel.onRaw = (raw) => got.push(raw)
+  channel.start()
+  socket.open()
+  // 没配 selfId：心跳仍要把自己的号记下来（配置没填时靠它兜底）
+  socket.emit('message', { post_type: 'meta_event', meta_event_type: 'heartbeat', time: 1, self_id: '99999', status: { online: true } })
+  assert.equal(got.length, 0, '心跳不能流进 turn/events —— 实测 69% 的事件行是它')
+  assert.equal(channel.selfId, '99999', 'self_id 兜底不受影响')
+  assert.equal(channel.state(), 'online', '收到帧就算活着，在线判据不受影响')
 })
 
 await check('引用原文：get_msg 返回字符串 CQ 码也认得', async () => {

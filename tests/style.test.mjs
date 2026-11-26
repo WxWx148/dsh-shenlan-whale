@@ -113,10 +113,10 @@ await check('规则：字数与条数有预算，防止又写回一篇文章', (
   for (const channel of ['private', 'group']) {
     for (const verbosity of ['brief', 'normal', 'chatty']) {
       const guide = styleGuide({ channel, verbosity })
-      // 预算从 360 抬到 400：六种组合的**全部规则**实测约 380 字。
-      // 360 时截断会从尾部整行砍掉，brief/chatty 档静默少了详略规则。
-      assert.ok(guide.length <= 400, `${channel}/${verbosity} 规则块 ${guide.length} 字，超预算`)
-      assert.ok(guide.split('\n').length <= 8, `${channel}/${verbosity} 规则块行数过多`)
+      // 预算 800（voice/style.mjs 的 GUIDE_BUDGET）：六种组合实测全部规则约 608 字，行数 11。
+      // 预算必须容得下全部规则：超了就整行砍，brief/chatty 档会静默少掉详略规则。
+      assert.ok(guide.length <= 800, `${channel}/${verbosity} 规则块 ${guide.length} 字，超预算`)
+      assert.ok(guide.split('\n').length <= 12, `${channel}/${verbosity} 规则块行数过多`)
       // 两档规则都必须在：渠道的和详略的，谁也不许被预算吃掉
       assert.ok(guide.includes(channel === 'group' ? '别抢话' : '私聊可以更松'), `${channel}/${verbosity} 少了渠道规则`)
       assert.ok(

@@ -340,6 +340,7 @@ export class SnowLumaRunner {
       at: 0,
     }
     this.polling = null
+    this.timer = null
   }
 
   relink(config) {
@@ -619,6 +620,33 @@ export class SnowLumaRunner {
     } finally {
       this.polling = null
     }
+  }
+
+  /**
+   * 面板只读快照，不会自己发请求。NapCat 有 startPolling()，SnowLuma 以前没有：
+   * 手动模式下宿主重启后如果没点过任何按钮，快照就停在初始值，把一个正跑着、
+   * 已接入 QQ、3001 上已有客户端的 SnowLuma 显示成「没在跑 / 没有客户端连上」。
+   *
+   * 这里只探活和读 WebUI（poll 内部已有 5 秒 / 8 秒节流），
+   * **不拉进程、不注入** —— 开机静默、手动点才起的语义不能被它破坏。
+   */
+  startPolling(intervalMs = 5000) {
+    if (this.timer) return
+    const tick = async () => {
+      try {
+        await this.poll()
+      } catch (error) {
+        this.log('[snowluma] 查询状态失败：' + String(error?.message || error))
+      }
+    }
+    this.timer = setInterval(tick, intervalMs)
+    this.timer.unref?.()
+    tick()
+  }
+
+  stopPolling() {
+    if (this.timer) clearInterval(this.timer)
+    this.timer = null
   }
 
   snapshot() {

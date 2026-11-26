@@ -65,7 +65,7 @@ export const SKILL_GROUPS = Object.freeze([
   { id: 'do', label: '动手', desc: '算账、在沙箱里跑、改东西', domain: 'capability' },
   { id: 'net', label: '上网', desc: '查资料、看网页', domain: 'capability' },
   { id: 'media', label: '看和听', desc: '认图、听语音、发表情', domain: 'capability' },
-  { id: 'care', label: '照看', desc: '到点提醒、冷场接话、早上补消息', domain: 'autonomy' },
+  { id: 'care', label: '自主活动', desc: '没人叫的时候自己做什么：提醒、主动开口、看热榜、发说说、写本子、每日简报', domain: 'autonomy' },
 ])
 
 /**
@@ -123,8 +123,6 @@ export const CATALOG = Object.freeze([
   // 代码能力组里只有这一项能让插件下次起不来，所以不给 medium。
   { id: 'do.dev', name: '改自己的代码', what: '看源码、搜关键词、改文件、跑脚本 —— 改之前会备份，关键启动文件还要额外点头', group: 'do', needs: ['sandbox'], tools: ['code_list', 'code_read', 'code_search', 'code_write', 'code_restore', 'run_command'], risk: 'high' },
   { id: 'do.self', name: '改自己', what: '调自己的说话习惯（不动人格）', group: 'do', needs: [], tools: ['self_tune'], risk: 'medium' },
-  { id: 'do.notebook', name: '写本子', what: '想写什么就写，按天存在本地', group: 'do', needs: [], tools: ['write_notebook', 'read_notebook'], risk: 'low' },
-  { id: 'do.qzone', name: '发空间说说', what: '用自己的口吻发一条 QQ 空间说说', group: 'do', needs: ['channel'], tools: ['qzone_post'], risk: 'medium' },
   // 退群 / 删好友合成一张卡：对主人来说都是「把某个对象从我的关系里去掉」，
   // 不必记两个入口。底层仍是两个独立工具，权限与确认各自把关。
   { id: 'do.member', name: '退群/删好友', what: '按主人的指令退出指定群聊，或删除指定 QQ 好友', group: 'do', needs: ['channel'], tools: ['leave_group', 'delete_friend'], risk: 'medium' },
@@ -135,7 +133,6 @@ export const CATALOG = Object.freeze([
   // ── 上网 ──────────────────────────────────────────────────────
   { id: 'net.search', name: '上网搜一下', what: '不知道的事去查，回来只说结论', group: 'net', needs: ['net'], tools: ['web_search'], risk: 'medium' },
   { id: 'net.fetch', name: '打开网页看', what: '给了链接就去看内容（能操作本机浏览器）', group: 'net', needs: ['net'], tools: ['web_fetch', 'browser'], risk: 'medium' },
-  { id: 'net.news', name: '看热榜', what: '各平台今天在热什么', group: 'net', needs: ['net'], tools: ['news_now', 'hot_news'], risk: 'low' },
 
   // ── 看和听 ────────────────────────────────────────────────────
   { id: 'media.image', name: '认图', what: '看得懂别人发的图和表情', group: 'media', needs: ['channel'], tools: ['image_read'], risk: 'low' },
@@ -150,9 +147,16 @@ export const CATALOG = Object.freeze([
   { id: 'media.refuse', name: '暂时不理人', what: '被冒犯时可以安静一阵子', group: 'media', needs: ['channel'], tools: ['refuse_person'], risk: 'medium' },
 
 
-  // ── 照看 ──────────────────────────────────────────────────────
+  // ── 自主活动 ──────────────────────────────────────────────────
+  // 「没人叫的时候自己在做什么」全放这一组，别散到「动手」「上网」里 ——
+  // 用户找的是「它自己会干的事」，不是「它调了哪个工具」。
   { id: 'care.remind', name: '到点提醒', what: '「明早八点叫我」这种能记住', group: 'care', needs: ['channel'], tools: ['remind', 'set_reminder'], risk: 'low' },
   { id: 'care.proactive', name: '主动开口', what: '有由头的时候先说一句', group: 'care', needs: ['channel', 'activity'], tools: ['proactive'], risk: 'medium' },
+  { id: 'net.news', name: '看热榜', what: '各平台今天在热什么', group: 'care', needs: ['net'], tools: ['news_now', 'hot_news'], risk: 'low' },
+  { id: 'do.qzone', name: '发空间说说', what: '用自己的口吻发一条 QQ 空间说说', group: 'care', needs: ['channel'], tools: ['qzone_post'], risk: 'medium' },
+  // 本子是自主活动的产物：自己找的事自己写下来。所以它跟着 activity 开关走 ——
+  // 把「自主活动」关掉，就不该还有一本自己找事写的本子。
+  { id: 'do.notebook', name: '写本子', what: '想写什么就写，按天存在本地', group: 'care', needs: ['activity'], tools: ['write_notebook', 'read_notebook'], risk: 'low' },
   { id: 'care.digest', name: '每日简报', what: '一天一次，说清发生了什么', group: 'care', needs: ['channel', 'activity'], tools: ['digest'], risk: 'low' },
 ])
 
@@ -225,16 +229,34 @@ const FAIL_STREAK_LIMIT = 3
 const IMPLEMENTED = new Set()
 
 /** 注册已经能调的工具。返回这次新加进去的名字（重复注册不算失败） */
-export function registerTools(names = []) {
+export function registerTools(names = [], options = {}) {
   const added = []
+  const internal = options?.internal === true
   for (const raw of names) {
     const name = String(raw || '').trim()
-    if (!name || IMPLEMENTED.has(name)) continue
+    if (!name) continue
+    // 内部阶段名单独记一份：它们算「已接上」，但不算「模型能调的工具」
+    if (internal) INTERNAL_TOOLS.add(name)
+    if (IMPLEMENTED.has(name)) continue
     IMPLEMENTED.add(name)
     added.push(name)
   }
   return added
 }
+
+/**
+ * 内部阶段名：模型调不到它们，白名单也管不着。
+ *
+ * `reply / split / tone` 是生成器内部的三个动作（回话、断句、换语气），
+ * `proactive` 是自主开口的触发点 —— 装配时由 index.js 注册进 IMPLEMENTED，
+ * 但**永远不会出现在 tools.whitelist 里**，因为那张表列的是模型能调的工具。
+ *
+ * 以前 toolsAllowed 不认这件事，于是只要白名单非空，
+ * 「接话 / 拆成几条发 / 看人下语气 / 主动开口」都会显示
+ * 「工具白名单里没有 reply，把它加进去才能用」，而用户根本加不进去 ——
+ * 面板上就是四个字「改不了」，关掉之后再也开不回来。
+ */
+const INTERNAL_TOOLS = new Set()
 
 /** 当前已接上的工具名（面板与测试对账用） */
 export function implementedTools() {
@@ -328,9 +350,16 @@ const NEED_HINT = Object.freeze({
 export function toolsAllowed(skill, config = {}) {
   const list = Array.isArray(config.tools?.whitelist) ? config.tools.whitelist.filter(Boolean) : []
   if (list.length === 0) return { ok: true, why: '' } // 留空 = 全部允许
-  const missing = (skill.tools || []).filter((tool) => !list.includes(tool))
+  // 白名单管的是「模型能调的工具」。两类别拿它去卡：
+  //   · 教出来的技能把自己的 id 写进 tools（那是权重表的虚拟键，见 missingImpl）；
+  //   · reply / split / tone / proactive 是生成器内部阶段，不进白名单（见 INTERNAL_TOOLS）。
+  // 不排掉这两类，只要白名单非空，这几项就永远「工具白名单里没有 X」，
+  // 关了再也开不回来 —— 面板上就是「改不了」。
+  const real = (skill?.tools || []).filter((tool) => tool && tool !== skill?.id && !INTERNAL_TOOLS.has(tool))
+  const missing = real.filter((tool) => !list.includes(tool))
   if (missing.length === 0) return { ok: true, why: '' }
-  return { ok: false, why: `工具白名单里没有 ${missing[0]}，把它加进去才能用` }
+  // 光说「缺 X」用户还是不知道去哪补；把面板上的位置写出来，他才加得进去
+  return { ok: false, why: `工具白名单里没有 ${missing[0]}，去「允许他/她调用的工具」里加一行 ${missing[0]} 才能用` }
 }
 
 /**
@@ -718,7 +747,12 @@ export class SkillBook {
       this.failStreak[id] = 0
     } else {
       row.fail += 1
-      this.failStreak[id] = (Number(this.failStreak[id]) || 0) + 1
+      // 已经关掉的技能不该再攒失败串：模型还可能再调它几轮，拿到的只是
+      // skill_off（压根没执行）。那种失败记进来会把连败撑到天上，
+      // 每次都报 autoOff，看着像「技能自己反复关」。关着就冻结连败计数。
+      if (this.states[id] !== STATE.OFF) {
+        this.failStreak[id] = (Number(this.failStreak[id]) || 0) + 1
+      }
     }
     this.stats[id] = row
 

@@ -245,6 +245,11 @@ export class BurstLedger {
     const files = []
     const seenImage = new Set()
     let forwardId = ''
+    // @ 列表也要合：第一条 @ 了我、第二条 @ 了别人，合成后两条事实都该在。
+    // 以前只取 first.payload，后面那条里的 @ 就静默丢了 ——
+    // 表现是「明明 @ 了老王，回话里当没这回事」。
+    const atOthers = []
+    const atNames = {}
     for (const one of list) {
       const payload = one?.payload || {}
       for (const pic of Array.isArray(payload.images) ? payload.images : []) {
@@ -255,6 +260,13 @@ export class BurstLedger {
       }
       if (Array.isArray(payload.files)) files.push(...payload.files)
       if (!forwardId && payload.forwardId) forwardId = String(payload.forwardId)
+      for (const qq of Array.isArray(payload.atOthers) ? payload.atOthers : []) {
+        const id = String(qq || '')
+        if (id && !atOthers.includes(id)) atOthers.push(id)
+      }
+      for (const [qq, name] of Object.entries(payload.atNames && typeof payload.atNames === 'object' ? payload.atNames : {})) {
+        if (qq && name && !atNames[qq]) atNames[qq] = String(name).slice(0, 40)
+      }
     }
     // 只有「一条文字、也没有任何图片/文件/转发」才是真的无事可合。
     // 以前 texts.length<=1 就提前返回，恰好把「文字 + 图片/转发」丢掉。
@@ -269,6 +281,8 @@ export class BurstLedger {
         ...(images.length ? { images } : {}),
         ...(files.length ? { files } : {}),
         ...(forwardId ? { forwardId } : {}),
+        ...(atOthers.length ? { atOthers } : {}),
+        ...(Object.keys(atNames).length ? { atNames } : {}),
       },
       // 记下合并了几条：后面要能查「这条回复是攒了几条想出来的」
       burstCount: texts.length,

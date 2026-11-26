@@ -157,6 +157,19 @@ await check('补回的记录不进重复闸门：turn 才认领得到要回复�
   assert.equal(runtime.claimMessage('m-normal'), false, '正常落盘的仍算见过，重复投递照旧拦住')
 })
 
+await check('两个宿主同时开着：同一条消息只能被一个进程认领', () => {
+  // 线上 2026-11-23：两个 DSH 窗口同时跑，30 分钟内 149 条消息有 95 条
+  // 同一个 messageId 被两个进程各处理一遍。接话概率 40% 因此变成 1-0.6²≈64%。
+  // 内存去重跨不了进程，只能靠数据目录里的认领文件原子抢。
+  const { dir, runtime } = open()
+  // 两个 Runtime 模拟两台宿主：pid 必须不同，否则会被当成「本进程先认领过」。
+  const second = new Runtime({ dir, now: () => BASE, pid: process.pid + 1 })
+  assert.equal(runtime.claimMessage('m-shared'), true, '第一个宿主先认领')
+  assert.equal(second.claimMessage('m-shared'), false, '第二个宿主必须看到第一个的认领')
+  assert.equal(second.claimMessage('m-other'), true, '不同的消息互不影响')
+  assert.equal(runtime.claimMessage('m-other'), false, '反过来也一样')
+})
+
 await check('补回先占坑再落盘：await 期间实时那条会被认作重复', async () => {
   // 老顺序是「落盘 → await onRestored → claim」。await 让出事件循环时，
   // 实时那条同 messageId 的投递抢进来，claim 还没占上 → 同一条入库两次

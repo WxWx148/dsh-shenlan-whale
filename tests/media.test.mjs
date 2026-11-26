@@ -145,6 +145,33 @@ await check('下载到的不是图片（比如登录页）：拒收', async () =
   assert.equal(buf, null)
 })
 
+await check('content-type 是 octet-stream 但字节是图：照样收下', async () => {
+  // 腾讯的图经常这么回。只认 content-type 会把好图拒掉，
+  // 转发里的图（尤其嵌套那层）最容易被拒 —— 表现就是「这张图取不到」。
+  const buf = await fetchImageBytes('https://multimedia.nt.qq.com.cn/x', {
+    fetch: async () => ({
+      ok: true,
+      headers: { get: (k) => (String(k).toLowerCase() === 'content-type' ? 'application/octet-stream' : '') },
+      arrayBuffer: async () => PNG,
+    }),
+  })
+  assert.ok(buf && buf.length === PNG.length, '字节是 PNG 就该收，不看它标什么类型')
+})
+
+await check('取图优先用 file_id，而不是 QQ 的原始文件名', async () => {
+  const dir = freshDir()
+  let asked = ''
+  const channel = {
+    getImage: async (file) => {
+      asked = String(file)
+      return { base64: PNG.toString('base64') }
+    },
+  }
+  const saved = await persistImage({ dir, pic: { file: 'ABCD.jpg', fileId: 'FID_123' }, channel })
+  assert.equal(saved.ok, true)
+  assert.equal(asked, 'FID_123', 'file_id 才是协议端自己的索引，文件名它认不出来')
+})
+
 console.log('\n事件接线：承诺挂在 pic 上')
 
 await check('attachImages 会写回 cached / localPath，并且同一张不重复挂', async () => {

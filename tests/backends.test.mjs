@@ -223,6 +223,33 @@ await check('接入状态问它自己的 API：「进程在跑」不等于「接
   assert.equal(runner.linkSnapshot().qq.status, 'available')
 })
 
+await check('面板快照由只读轮询刷新：宿主重启后不再停在旧值', async () => {
+  const dir = path.join(root, 'snowluma-poll')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(path.join(dir, 'index.mjs'), '// entry')
+  writeFileSync(path.join(dir, nativeName), '')
+  let probes = 0
+  const runner = new SnowLumaRunner({
+    config: { channel: { snowlumaDir: dir, snowlumaPort: 5099 } },
+    probe: async () => { probes += 1; return true },
+    // 不碰本机那个真的 5099：只读链路也要在测试里断干净
+    fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+    log: () => {},
+  })
+  assert.equal(runner.snapshot().at, 0, '起始是空快照，复现宿主重启后的面板')
+  runner.startPolling(20)
+  // 首次 poll 要查一次进程（Windows 上是一次 PowerShell），给足时间等它落地
+  for (let i = 0; i < 100 && runner.snapshot().at === 0; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+  assert.ok(probes >= 1, '定时器必须自己去探活')
+  assert.ok(runner.snapshot().at > 0, '快照必须被刷新，不能停在初始值')
+  runner.stopPolling()
+  runner.last.at = 0
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  assert.equal(runner.snapshot().at, 0, '停掉以后不许再刷新')
+})
+
 await check('接入：挑没注入的那个 QQ，POST /load，变成已登录才算成功', async () => {
   const reply = (body, status = 200) => ({ ok: status < 400, status, json: async () => body })
   let loaded = false

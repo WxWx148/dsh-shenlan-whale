@@ -231,6 +231,20 @@ await check('手动重新打开技能会清零旧失败串，不会下一次失�
   assert.equal(book.record('net.search', false).autoOff, false, '不能拿旧失败串立刻关')
 })
 
+await check('已关掉的技能再记失败：不累加连败、不再报 autoOff（skill_off 死循环）', () => {
+  const book = openBook({ states: { 'media.at': STATE.OFF } })
+  const first = book.record('media.at', false)
+  const second = book.record('media.at', false)
+  assert.equal(first.autoOff, false, '已经关着了，不该再说「刚自动关掉」')
+  assert.equal(second.autoOff, false)
+  assert.equal(book.failStreak['media.at'] || 0, 0, '关着的技能被调失败不该再涨连败')
+  assert.equal(book.stats['media.at'].fail, 2, '但失败次数本身仍要如实记下来')
+  // 手动打开后重新计数，第一次普通失败不能立刻又关
+  assert.equal(book.setState('media.at', STATE.ON).ok, true)
+  assert.equal(book.record('media.at', false).autoOff, false)
+  assert.equal(book.failStreak['media.at'], 1)
+})
+
 await check('重启不继承旧失败串：上次失败再多，重启后第一次失败也不自动关', () => {
   const book = openBook({ failStreak: { 'net.search': 99 } })
   assert.equal(book.record('net.search', false).autoOff, false)
@@ -460,6 +474,43 @@ await check('自主活动关掉后，「主动开口」用不了（不能只在�
   const state = stateOf(skill, { config })
   assert.equal(state.state, STATE.BLOCKED)
   assert.match(state.why, /自主活动/)
+})
+
+await check('写本子归自主活动：自主活动关着时它也用不了', () => {
+  // 用户口径：「写本子归属自主活动」——不只是显示上归到那一组，
+  // 权限也要跟着走。不然关掉自主活动，它照样能自己找事写，开关就是空的。
+  const skill = CATALOG.find((row) => row.id === 'do.notebook')
+  const on = stateOf(skill, { config: openConfig() })
+  assert.equal(on.state, STATE.ON, `开着时该能用，实际：${on.why}`)
+
+  const config = { ...openConfig(), activity: { ...DEFAULTS.activity, enabled: false } }
+  const state = stateOf(skill, { config })
+  assert.equal(state.state, STATE.BLOCKED)
+  assert.match(state.why, /自主活动/, `要说清是自主活动关着，实际：${state.why}`)
+})
+
+await check('内部阶段名和教出来的 id 不该被工具白名单卡住', () => {
+  // reply / split / tone / proactive 是生成器内部的动作，模型调不到，
+  // 也永远不会出现在 tools.whitelist 里（那张表列的是模型能调的工具）。
+  // 以前 toolsAllowed 一并比对，于是白名单一收紧，这四项就永久「用不了」，
+  // 关掉再也开不回来 —— 面板上就是四个字「改不了」。
+  registerTools(['reply', 'split', 'tone', 'proactive'], { internal: true })
+  const config = { ...openConfig(), tools: { whitelist: ['calc'] } }
+  for (const id of ['talk.reply', 'talk.split', 'talk.tone']) {
+    const skill = CATALOG.find((row) => row.id === id)
+    const state = stateOf(skill, { config })
+    assert.notEqual(state.state, STATE.BLOCKED, `${id} 被白名单误伤了：${state.why}`)
+  }
+  // 教出来的技能把自己的 id 写进 tools，那是权重表的虚拟键，不是执行器
+  const taught = { id: 'taught.9', name: '凭感觉接话', what: 'x', group: 'talk', needs: [], tools: ['taught.9'], source: 'taught' }
+  const state = stateOf(taught, { config, states: { 'taught.9': 'on' } })
+  assert.equal(state.state, STATE.ON, state.why)
+
+  // 但真工具没进白名单仍然要拦 —— 别为了修误伤把闸门整个拆了
+  const net = CATALOG.find((row) => row.id === 'net.search')
+  const blocked = stateOf(net, { config })
+  assert.equal(blocked.state, STATE.BLOCKED)
+  assert.match(blocked.why, /web_search/)
 })
 
 // ── 14. id 唯一：忘掉中间一个不能导致撞车 ────────────────────

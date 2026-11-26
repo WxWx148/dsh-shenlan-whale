@@ -168,6 +168,97 @@ await check('CQ 字符串形式的 content 也能读出正文，不是只剩条�
   assert.match(rows[0].text, /按 N\+1/)
 })
 
+await check('转发里的转发：depth=2 读到最里面，子内容贴在父节点后面', async () => {
+  const fake = Object.create(OneBotChannel.prototype)
+  fake.sendRaw = async (action, params) => {
+    const id = String(params?.id || '')
+    if (id === 'outer') {
+      return { messages: [
+        { sender: { nickname: '阿三' }, content: [{ type: 'text', data: { text: '外层第一句' } }] },
+        { sender: { nickname: '阿四' }, content: [{ type: 'forward', data: { id: 'middle' } }] },
+        { sender: { nickname: '阿三' }, content: [{ type: 'text', data: { text: '外层最后一句' } }] },
+      ] }
+    }
+    if (id === 'middle') {
+      return { messages: [
+        { sender: { nickname: '小五' }, content: [{ type: 'text', data: { text: '中层的话' } }] },
+        { sender: { nickname: '小六' }, content: [{ type: 'forward', data: { id: 'inner' } }] },
+      ] }
+    }
+    if (id === 'inner') {
+      return { messages: [{ sender: { nickname: '小七' }, content: [{ type: 'text', data: { text: '内层最深处的话' } }] }] }
+    }
+    return { messages: [] }
+  }
+  const rows = await OneBotChannel.prototype.getForward.call(fake, 'outer', 200, 2)
+  // 只传 depth=1 时这里只剩一行 [嵌套转发]，模型据此答「里面没写」
+  assert.ok(rows.some((row) => /内层最深处的话/.test(row.text)), '转发里套的转发再套一层也要读出来')
+  // 转发节点常常没有时间戳，摘要层会退回原顺序：子内容必须紧跟父节点
+  const idx = rows.findIndex((row) => /转发了/.test(row.text))
+  assert.match(rows[idx + 1].text, /中层的话/, '子内容要贴在父节点后面，不能堆到时间线末尾')
+  assert.equal(rows[rows.length - 1].text, '外层最后一句', '外层最后一句仍然是最后一句')
+  assert.equal(rows.forwardTotal, 3, '总数报外层条数，不把嵌套展开的算进去')
+  assert.equal(rows.forwardNested, 3, '嵌进来几条要单独报')
+})
+
+await check('转发里的转发：自己转自己不打转，读不到要留痕', async () => {
+  let calls = 0
+  const loop = Object.create(OneBotChannel.prototype)
+  loop.sendRaw = async (action, params) => {
+    calls += 1
+    const id = String(params?.id || '')
+    if (id === 'A') return { messages: [{ sender: { nickname: '甲' }, content: [{ type: 'forward', data: { id: 'B' } }] }] }
+    if (id === 'B') return { messages: [{ sender: { nickname: '乙' }, content: [{ type: 'forward', data: { id: 'A' } }] }] }
+    throw new Error('不该请求到这里')
+  }
+  const rows = await OneBotChannel.prototype.getForward.call(loop, 'A', 200, 3)
+  assert.equal(calls, 2, '同一段只请求一次，环不能重复打接口')
+  assert.match(rows.map((row) => row.text).join('\n'), /同一段/, '转回来那段要说明是同一段，不是空白')
+
+  // 嵌套那段协议端报错时，不能只剩一个空占位
+  const bad = Object.create(OneBotChannel.prototype)
+  bad.sendRaw = async (action, params) => {
+    if (String(params?.id) === 'top') {
+      return { messages: [{ sender: { nickname: '甲' }, content: [{ type: 'forward', data: { id: 'boom' } }] }] }
+    }
+    throw new Error('协议端 1404 找不到该转发')
+  }
+  const badRows = await OneBotChannel.prototype.getForward.call(bad, 'top', 200, 2)
+  assert.match(badRows[0].text, /读不到/, '读不到要留可见说明，静默的空格最坑')
+  assert.match(badRows[0].text, /1404/, '原因也要带出来，否则只能盲猜')
+})
+
+await check('转发里的转发：里面的图也要带 file_id 出来', async () => {
+  const fake = Object.create(OneBotChannel.prototype)
+  fake.sendRaw = async (action, params) => {
+    const id = String(params?.id || '')
+    if (id === 'outer') {
+      return { messages: [{ sender: { nickname: '甲' }, content: [{ type: 'forward', data: { id: 'mid' } }] }] }
+    }
+    if (id === 'mid') {
+      return { messages: [{ sender: { nickname: '乙' }, content: [{ type: 'forward', data: { id: 'deep' } }] }] }
+    }
+    if (id === 'deep') {
+      return { messages: [{ sender: { nickname: '丙' }, content: [{ type: 'image', data: { file: 'B.jpg', file_id: 'FID_B' } }] }] }
+    }
+    return { messages: [] }
+  }
+  const rows = await OneBotChannel.prototype.getForward.call(fake, 'outer', 200, 2)
+  const pics = []
+  for (const row of rows) pics.push(...(Array.isArray(row?.imageItems) ? row.imageItems : []))
+  assert.equal(pics.length, 1, '最里面那层的图要能被收集到')
+  assert.equal(pics[0].fileId, 'FID_B', 'file_id 不能丢：url 过期后只剩它能取到图')
+})
+
+await check('转发头部点明有几段是里面又套的转发', () => {
+  const digest = digestForward(
+    [{ sender: '阿三', text: '甲说的话' }, { sender: '小五', text: '↳ 里面的话' }],
+    { total: 1, nested: 1 },
+  )
+  assert.match(digest.text, /转发里又套的转发/, '不点明的话，嵌套内容会被当成这个群里的发言人')
+  assert.match(digest.text, /↳/, '要说明行首箭头表示嵌套层数')
+})
+
 await check('转发头部报真实总数，并说明这次只展开了多少', () => {
   const nodes = Array.from({ length: 18 }, (_, i) => ({ sender: '阿三', text: `第${i + 1}条内容`, time: 1700000000 + i * 60 }))
   const digest = digestForward(nodes.slice(0, 5), { maxChars: 3000, total: 18, truncated: false })

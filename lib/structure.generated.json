@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-11-22T14:13:57.660Z",
+  "generatedAt": "2026-11-25T14:53:23.619Z",
   "schema": 1,
   "api": {
     "base": "/api/shenlan",
@@ -355,7 +355,7 @@
           "file": "onebot.mjs",
           "path": "channel/onebot.mjs",
           "dir": ".",
-          "lines": 1463,
+          "lines": 1552,
           "exports": [
             "OneBotChannel",
             "friendlySendError",
@@ -368,7 +368,7 @@
           "file": "snowluma.mjs",
           "path": "channel/snowluma.mjs",
           "dir": ".",
-          "lines": 737,
+          "lines": 765,
           "exports": [
             "DEFAULT_WEBUI_PORT",
             "SnowLumaRunner",
@@ -499,7 +499,7 @@
           "file": "style.mjs",
           "path": "voice/style.mjs",
           "dir": ".",
-          "lines": 330,
+          "lines": 333,
           "exports": [
             "STYLE_PROFILE",
             "hardWrap",
@@ -660,7 +660,7 @@
           "file": "behavior.mjs",
           "path": "decide/behavior.mjs",
           "dir": ".",
-          "lines": 230,
+          "lines": 238,
           "exports": [
             "BEHAVIOR",
             "BEHAVIOR_LIST",
@@ -674,7 +674,7 @@
           "file": "burst.mjs",
           "path": "decide/burst.mjs",
           "dir": ".",
-          "lines": 291,
+          "lines": 305,
           "exports": [
             "BurstLedger",
             "DEFAULT_MERGE_WINDOW_MS",
@@ -853,7 +853,7 @@
           "file": "index.mjs",
           "path": "turn/index.mjs",
           "dir": ".",
-          "lines": 3065,
+          "lines": 3321,
           "exports": [
             "Turn",
             "buildPrompt",
@@ -939,7 +939,7 @@
           "file": "memory.mjs",
           "path": "mind/memory.mjs",
           "dir": ".",
-          "lines": 611,
+          "lines": 739,
           "exports": [
             "IDENTITY_COGNITION",
             "WhaleMemory",
@@ -1168,7 +1168,7 @@
           "file": "forward.mjs",
           "path": "ability/forward.mjs",
           "dir": ".",
-          "lines": 172,
+          "lines": 180,
           "exports": [
             "FORWARD_READING_RULE",
             "digestForward"
@@ -1270,7 +1270,7 @@
           "file": "media.mjs",
           "path": "ability/media.mjs",
           "dir": ".",
-          "lines": 243,
+          "lines": 245,
           "exports": [
             "attachImages",
             "extOf",
@@ -1298,7 +1298,7 @@
           "file": "skill.mjs",
           "path": "ability/skill.mjs",
           "dir": ".",
-          "lines": 999,
+          "lines": 1033,
           "exports": [
             "CATALOG",
             "LIMITS",
@@ -1344,7 +1344,7 @@
           "file": "tools.mjs",
           "path": "ability/tools.mjs",
           "dir": ".",
-          "lines": 2099,
+          "lines": 2267,
           "exports": [
             "calc",
             "createTools",
@@ -1601,7 +1601,7 @@
           "file": "panel-view.mjs",
           "path": "view/panel-view.mjs",
           "dir": ".",
-          "lines": 2685,
+          "lines": 2712,
           "exports": [
             "CARD_PARTS",
             "PAGE_CARDS",
@@ -1793,7 +1793,7 @@
           "file": "panel.mjs",
           "path": "truth/panel.mjs",
           "dir": ".",
-          "lines": 700,
+          "lines": 703,
           "exports": [
             "LEVEL",
             "PANEL_GROUPS",
@@ -2018,7 +2018,7 @@
           "file": "runtime.mjs",
           "path": "app/runtime.mjs",
           "dir": ".",
-          "lines": 1615,
+          "lines": 1752,
           "exports": [
             "RISK",
             "Runtime"
@@ -2060,7 +2060,7 @@
         "file": "client.panel.js",
         "path": "lib/client.panel.js",
         "dir": ".",
-        "lines": 3659,
+        "lines": 3683,
         "exports": [],
         "via": "regex"
       },
@@ -2084,7 +2084,7 @@
     "parentsLanded": 12,
     "parentsPlanned": 0,
     "files": 79,
-    "lines": 37086,
+    "lines": 38123,
     "pages": 7,
     "routes": 14,
     "flatModules": 2,

@@ -320,6 +320,9 @@ const TOOL_HINTS = Object.freeze({
   code_list: '{"path":"lib","recursive":0}',
   run_command: '{"bin":"node","args":["scripts/check-layers.mjs"]}',
   recall: '{"query":"上次说的那个"}',
+  // 两栏给两个例子，不让模型猜：impression 是标签，note 是还挂着的事。
+  // 只写文字说明，它常常把「他今天说想吃火锅」当印象写进去 —— 那是对话，不是标签。
+  remember_person: '{"user_id":"10001","impression":"写小说的，脾气冲但护短","note":"答应帮我看大纲"}',
   browser: '{"action":"open","url":"https://example.com"}',
   // 不给默认 source：以前写死 "quote"，模型不传参时只找引用里的图，
   // 而用户明明是把图单独发在同一条消息里 —— 于是直接回「引用的消息里没有图」，
@@ -424,6 +427,19 @@ function imageExt(buffer) {
   return 'jpg'
 }
 
+/**
+ * 认图片只认文件头。
+ * 腾讯的图经常回 application/octet-stream，按 content-type 判断会把好图挡在外面 ——
+ * 转发里的图（尤其嵌套那层）最常撞上这个，表现就是「这张图取不到」。
+ */
+function looksImage(buffer) {
+  const head = Buffer.isBuffer(buffer) && buffer.length > 12 ? buffer : Buffer.alloc(0)
+  return (head[0] === 0x89 && head[1] === 0x50)
+    || (head[0] === 0x47 && head[1] === 0x49)
+    || (head[0] === 0x52 && head[1] === 0x49)
+    || (head[0] === 0xff && head[1] === 0xd8)
+}
+
 function scopeName(row) {
   if (row?.scope === 'group') return `群 ${row.group || String(row.conversation || '').replace(/^group:/, '')}`
   return '私聊'
@@ -462,8 +478,10 @@ export function createTools(input = {}) {
 
   const add = (name, handler) => {
     registry.set(name, handler)
-    // 登记到技能层：从此技能页会把用到它的那几项算成「能用」
-    if (runtime && typeof runtime.registerTools === 'function') runtime.registerTools([name])
+    // 登记到技能层这件事挪到 createTools 末尾一次性做：
+    // 在这里逐个调 registerTools([name])，每次都被当成「新接入」，
+    // 于是每次启动往审计写 73 条 tools_wired（占全部审计 55%，真异常被淹）。
+    // 功能不变 —— 工具照样全部接入，只是审计从 73 行并成 1 行。
   }
 
   /** 频率闸：同一件事一小时最多几次。返回 false 表示这次不给 */
@@ -541,16 +559,22 @@ export function createTools(input = {}) {
     // 只剩 attachImages 当时写回的 localPath。以前这里没读它，于是隔一阵的图
     // 全退到 pic.url（CDN 几小时就过期）→ 下载失败 →「这张图取不到」。
     // file 是 QQ 的原始文件名、不是本地路径，不能替代 localPath。
-    const localPath = String(pic?.localPath || '')
+    const localPath = String(pic?.localPath || pic?.path || '')
     if (localPath) {
       try {
-        if (existsSync(localPath) && statSync(localPath).size <= imageLimit) return readFileSync(localPath)
+        if (existsSync(localPath) && statSync(localPath).size <= imageLimit) {
+          const head = readFileSync(localPath)
+          if (looksImage(head)) return head
+        }
       } catch {}
     }
     const raw = String(pic.file || '')
     const local = raw.replace(/^file:\/\//, '')
     try {
-      if (local && existsSync(local) && statSync(local).size <= imageLimit) return readFileSync(local)
+      if (local && existsSync(local) && statSync(local).size <= imageLimit) {
+        const head = readFileSync(local)
+        if (looksImage(head)) return head
+      }
     } catch {}
     const download = async (url) => {
       if (!/^https?:/i.test(String(url || ''))) return null
@@ -559,10 +583,9 @@ export function createTools(input = {}) {
           headers: { 'user-agent': 'Mozilla/5.0', referer: 'https://qq.com/' },
           signal: AbortSignal.timeout(12_000),
         })
-        const type = String(res.headers.get('content-type') || '')
-        if (!res.ok || (type && !type.startsWith('image/'))) return null
+        if (!res.ok) return null
         const buffer = Buffer.from(await res.arrayBuffer())
-        return buffer.length && buffer.length <= imageLimit ? buffer : null
+        return looksImage(buffer) && buffer.length <= imageLimit ? buffer : null
       } catch {
         return null
       }
@@ -570,10 +593,11 @@ export function createTools(input = {}) {
     let buffer = await download(pic.url)
     if (buffer) return buffer
     if (channel && typeof channel.getImage === 'function') {
-      const got = await channel.getImage(raw || pic.url || '')
+      // file 是 QQ 的原始文件名，协议端多半不认；file_id 才是它自己的索引
+      const got = await channel.getImage(pic.fileId || raw || pic.url || '')
       if (got.base64) {
         const data = Buffer.from(got.base64, 'base64')
-        return data.length <= imageLimit ? data : null
+        if (looksImage(data) && data.length <= imageLimit) return data
       }
       if (got.url) {
         buffer = await download(got.url)
@@ -581,7 +605,10 @@ export function createTools(input = {}) {
       }
       if (got.file && existsSync(got.file)) {
         try {
-          if (statSync(got.file).size <= imageLimit) return readFileSync(got.file)
+          if (statSync(got.file).size <= imageLimit) {
+            const head = readFileSync(got.file)
+            if (looksImage(head)) return head
+          }
         } catch {}
       }
     }
@@ -718,7 +745,7 @@ export function createTools(input = {}) {
       if (Array.isArray(ctx.forwardAll)) {
         for (const row of ctx.forwardAll) {
           for (const one of (Array.isArray(row?.imageItems) ? row.imageItems : [])) {
-            if (one?.file || one?.url) forwardPics.push(one)
+            if (one?.file || one?.url || one?.fileId) forwardPics.push(one)
           }
         }
       }
@@ -744,6 +771,9 @@ export function createTools(input = {}) {
         } catch {}
       }
       if (!pic) {
+        // 「转发里没有图」和「有图但取不到」是两回事，分开说，
+        // 否则模型会把协议端的问题说成「你发的那段里没图」。
+        const hadPic = Array.isArray(ctx.forwardAll) && ctx.forwardAll.some((row) => Number(row?.images) > 0)
         return {
           ok: false,
           error: source === 'quote'
@@ -751,7 +781,9 @@ export function createTools(input = {}) {
             : source === 'current'
               ? '当前消息里没有图'
               : source === 'forward'
-                ? '转发记录里没有图'
+                ? (hadPic
+                  ? '转发里确实有图，但协议端没给能用的地址（链接可能已经过期），这张取不到'
+                  : '转发记录里没有图')
                 : '要给我一张图（文件路径或聊天里的图）',
         }
       }
@@ -997,8 +1029,25 @@ export function createTools(input = {}) {
     const memory = runtime && runtime.memory
     const key = String(args.uin ?? args.qq ?? args.name ?? args.query ?? '').trim()
     if (!memory || !key) return { ok: false, error: '没有可查的人' }
-    const person = Object.values(memory.data.people || {}).find((item) => String(item.uin) === key || String(item.name || '').includes(key))
-    return person ? { ok: true, text: `${person.name || person.uin}（${person.uin}）\n${(person.notes || []).join('；')}` } : { ok: false, error: '没有这个人的档案' }
+    // 按名找人交给 resolvePerson：它先认号、再认全名、最后包含匹配，
+    // 重名时**不替调用方挑一个** —— 叫错人比查不到更糟。
+    const hits = memory.resolvePerson(key)
+    if (!hits.length) {
+      // 查不到是「没有这个人」，不是「工具坏了」：回 ok 才是答案，
+      // 回 ok:false 会被技能统计记成失败、连错几次还会把这个技能自动关掉。
+      return { ok: true, text: `没有「${key}」的档案。` }
+    }
+    if (hits.length > 1) {
+      // 重名不瞎选：把候选列出来让模型问清楚。
+      const list = hits.slice(0, 8).map((item) => `- ${item.name || '（没名字）'}（QQ ${item.uin}）`).join('\n')
+      return { ok: true, text: `叫「${key}」的有好几个人，要查哪个：\n${list}` }
+    }
+    const card = memory.personCard(hits[0].uin, { notes: 12 })
+    const lines = [`${card.name || card.uin}（QQ ${card.uin}）`]
+    if (card.impression) lines.push(`印象：${card.impression}`)
+    if (card.notes.length) lines.push(card.notes.join('；'))
+    if (card.noteCount > card.notes.length) lines.push(`（还有 ${card.noteCount - card.notes.length} 条更早的备注）`)
+    return { ok: true, text: lines.join('\n') }
   })
 
   add('thread_summary', (args = {}, ctx = {}) => {
@@ -1033,7 +1082,18 @@ export function createTools(input = {}) {
     try {
       await channel.sendImage(target.scope, target.target, item.path)
     } catch (error) {
-      return { ok: false, error: '表情没发出去：' + brief(error?.message || error, 80) }
+      // 「等通道回应超时」只说明这一张没等到回复，不等于协议端断了 ——
+      // 实测模型会把它说成「连接断了，你去重连」，主人照着去重连往往白折腾。
+      // 这里把「这是什么错、该不该重试」直接写给模型，别让它自己猜。
+      const raw = brief(error?.message || error, 80)
+      const timeout = /超时|timeout|timed out/i.test(raw)
+      return {
+        ok: false,
+        error: timeout
+          ? `表情没发出去：${raw}。这是通道等回应超时，不代表连接断了；可以先重试一次，别急着让主人去重连。`
+          : `表情没发出去：${raw}`,
+        ...(timeout ? { retryable: true } : {}),
+      }
     }
     return { ok: true, text: `发了一张表情${item.labels.length ? '（' + item.labels.join('、') + '）' : ''}`, data: { file: item.file, labels: item.labels } }
   })
@@ -1219,8 +1279,35 @@ export function createTools(input = {}) {
     if (missing) return missing
     const target = targetOf(ctx)
     if (!target || target.scope !== 'group') return { ok: false, error: '只能在群聊里 @ 人' }
-    const qq = String(args.qq ?? args.uin ?? args.user_id ?? '').replace(/\D/g, '')
+    let qq = String(args.qq ?? args.uin ?? args.user_id ?? '').replace(/\D/g, '')
     const text = String(args.text || args.say || '').trim().slice(0, 60)
+    // 只给名字也要能 @：先翻人物档案，再翻群成员名单。
+    // 两处都找不到就让模型补号 —— 绝不替它猜一个号，@ 错人比不 @ 更糟。
+    const name = String(args.name ?? args.who ?? '').trim()
+    if (!qq && name) {
+      const fromMemory = runtime?.memory?.resolvePerson?.(name) || []
+      if (fromMemory.length === 1) qq = String(fromMemory[0].uin || '').replace(/\D/g, '')
+      else if (fromMemory.length > 1) {
+        const list = fromMemory.slice(0, 8).map((item) => `${item.name || '（没名字）'}（QQ ${item.uin}）`).join('、')
+        return { ok: false, error: `叫「${name}」的有好几个人，给我 QQ 号：${list}` }
+      } else if (typeof channel?.groupMembers === 'function') {
+        // 档案里没有就现查这个群：群名片、昵称都认，同名也算重名处理。
+        let members = []
+        try { members = await channel.groupMembers(target.target) } catch { members = [] }
+        const want = name.toLowerCase()
+        const hits = (Array.isArray(members) ? members : []).filter((one) => {
+          const card = String(one?.card || one?.nickname || one?.name || '').trim().toLowerCase()
+          return card === want || (card && card.includes(want))
+        })
+        if (hits.length === 1) {
+          qq = String(hits[0].user_id ?? hits[0].uin ?? hits[0].qq ?? '').replace(/\D/g, '')
+        } else if (hits.length > 1) {
+          const list = hits.slice(0, 8).map((one) => `${one.card || one.nickname || '（没名字）'}（QQ ${one.user_id}）`).join('、')
+          return { ok: false, error: `群里叫「${name}」的有好几个人，给我 QQ 号：${list}` }
+        }
+      }
+      if (!qq) return { ok: false, error: `档案和群成员里都没有「${name}」，给我 QQ 号` }
+    }
     if (!/^\d{5,12}$/.test(qq) || !text) return { ok: false, error: 'qq 或要说的话不合法' }
     const selfId = String(channel?.selfId || runtime?.config?.channel?.selfId || '')
     if (selfId && qq === selfId) {
@@ -1278,7 +1365,13 @@ export function createTools(input = {}) {
     // 否则「第一批是整理过的、后面是原始碎片」，模型读起来会前后矛盾
     // 头部报的是整段转发的真实条数，不是这一页的 12 条 ——
     // 否则工具说「共 12 条」、首屏说「共 18 条」，模型会以为有两份不同的记录。
-    const digest = digestForward(part, { maxChars: 3000, total: Number(all.forwardTotal) || all.length, truncated: all.forwardTruncated === true })
+    const digest = digestForward(part, {
+      maxChars: 3000,
+      total: Number(all.forwardTotal) || all.length,
+      truncated: all.forwardTruncated === true,
+      // 这一页里带 ↳ 的是嵌套转发展开出来的，说清了才不会当成这一页的人
+      nested: part.filter((one) => /^↳/.test(String(one?.text || ''))).length,
+    })
     // nextOffset 是「这一段实际读掉了几条」，不是 `part.length`：
     // 有截断时按 part.length 前进会漏掉没展开的那部分，按条数写死又会重复。
     const consumed = Math.max(1, Math.min(part.length, Number(digest.nextOffset) || part.length))
@@ -1512,14 +1605,66 @@ export function createTools(input = {}) {
   })
 
   add('remember_person', (args = {}) => {
-    const uin = String(args.user_id ?? args.qq ?? args.uin ?? '').replace(/\D/g, '')
-    const note = String(args.note ?? args.text ?? '').trim().slice(0, 160)
-    if (!uin || !note) return { ok: false, error: '要给我 QQ 号和要记的事' }
     // 与同组 remember_fact / remember_self 同口径：记忆没接上时给明确错误，
     // 别让空访问被外层 call() 吞成模糊的 tool_failed。
     if (!runtime?.memory) return { ok: false, error: '记忆没接上' }
-    const result = runtime.memory.rememberPerson(uin, { note, name: String(args.name || ''), impression: String(args.impression || '') })
-    return result.ok ? { ok: true, text: `记住了关于 ${uin} 的事：${note}` } : { ok: false, error: result.error }
+    const memory = runtime.memory
+    const note = String(args.note ?? args.text ?? '').trim().slice(0, 160)
+    const impression = args.impression !== undefined ? String(args.impression).trim() : undefined
+    const name = String(args.name || '').trim()
+    const oldNote = String(args.old_note ?? args.replace_note ?? '').trim()
+    const forgetNote = String(args.forget_note ?? args.remove_note ?? '').trim()
+    // 只给名字也要能记：以前这里死要 QQ 号，模型手上只有「老王」时就只能回
+    // 「要给我 QQ 号」——主人说的明明是「记住老王爱写小说」。
+    // 先用 resolvePerson 找，找得到就用；找不到又没号，才让模型补号。
+    let uin = String(args.user_id ?? args.qq ?? args.uin ?? '').replace(/\D/g, '')
+    if (!uin && name) {
+      const hits = memory.resolvePerson(name)
+      if (hits.length === 1) uin = String(hits[0].uin)
+      else if (hits.length > 1) {
+        const list = hits.slice(0, 8).map((item) => `${item.name || '（没名字）'}（QQ ${item.uin}）`).join('、')
+        return { ok: false, error: `叫「${name}」的有好几个人，给我 QQ 号：${list}` }
+      }
+    }
+    if (!uin && name) {
+      // 全新的人：没有号就先建不了档，说清缺什么，别假装记了。
+      return { ok: false, error: `还没记过「${name}」，给我 QQ 号我才能建档案` }
+    }
+    if (!uin) return { ok: false, error: '要给我 QQ 号（或者已经记过的名字）' }
+    // 改档案（印象/换备注/删备注）走 revisePerson：它不会把 lastAt 刷成「刚聊过」。
+    const revising = impression !== undefined || oldNote || forgetNote
+    if (revising && memory.person(uin)) {
+      const result = memory.revisePerson(uin, {
+        impression,
+        note: note || undefined,
+        replaceNote: oldNote || undefined,
+        removeNote: forgetNote || undefined,
+      })
+      if (!result.ok) return { ok: false, error: result.error }
+      const what = result.changed.length ? result.changed.join('、') : '没有变化'
+      // 印象是覆盖式：说清这一点，模型才不会以为「又加了一条印象」，
+      // 然后在提示词里同时看到新旧两条而按旧的说话。
+      const tail = result.changed.includes('印象') ? '（印象是整条覆盖的，以后就按这条新的看）' : ''
+      return { ok: true, text: `${uin} 的档案改好了：${what}${tail}` }
+    }
+    // 只给号 + 名字也算一次记录：先建档，后面再补备注和印象。
+    // 以前这里死要 note，模型说「记住这人叫老王」时只能回「要记什么」。
+    if (!note && impression === undefined && !name) return { ok: false, error: '要记什么？给我名字、备注或印象' }
+    // 先说清这条备注是不是已经在了：重复写不能装作又记了一条，
+    // 否则模型会以为记了两遍、后面按「多条备注」去讲。
+    const existed = note && (memory.person(uin)?.notes || []).some((one) => String(one).trim() === note)
+    const result = memory.rememberPerson(uin, { note, name, impression: impression || '' })
+    if (!result.ok) return { ok: false, error: result.error }
+    const text = existed
+      ? `这条备注本来就有，没重复记：${note}`
+      : note
+        // 写备注时当场提醒口径：它是「还挂着的事」，办完就该清掉。
+        // 只在档案页里写一句「备注是互动」，模型翻不到；贴在它刚写完的这一行才看得见。
+        ? `记下 ${uin} 还挂着的事：${note}（办完了用 forget_note 删掉，别留成陈年记录）`
+        : impression
+          ? `记下了对 ${uin} 的印象：${impression}`
+          : `记下了 ${uin} 是「${name}」`
+    return { ok: true, text }
   })
 
   add('my_memory', (args = {}) => {
@@ -1902,7 +2047,7 @@ export function createTools(input = {}) {
     ].join('\n'),
   }))
 
-  add('write_notebook', (args = {}) => {
+  add('write_notebook', (args = {}, ctx = {}) => {
     const text = String(args.text ?? args.content ?? '').trim()
     if (!text) return { ok: false, error: '要写什么？' }
     const title = String(args.title || '').trim().slice(0, 40)
@@ -1912,6 +2057,17 @@ export function createTools(input = {}) {
     try {
       mkdirSync(dirName, { recursive: true })
       appendFileSync(file, `${title ? `\n## ${time} ${title}` : `\n### ${time}`}\n\n${text.slice(0, 4000)}\n`, 'utf8')
+      // 写本子是自主活动的产物：单独记一条，面板「自主活动」里才看得见他写了什么。
+      // 只留摘要 —— 正文能到 4000 字，活动日志每行只收 500。
+      // 记活动失败不能连累写入：本子已经落盘了，不能因为日志出错就回「没写进去」。
+      try {
+        runtime?.logActivity?.({
+          at: Date.now(),
+          kind: 'notebook',
+          text: `在本子上写了${title ? `《${title}》` : ''}：${text.replace(/\s+/g, ' ').slice(0, 200)}`,
+          source: ctx.event ? 'chat' : 'auto',
+        })
+      } catch {}
       return { ok: true, text: `写进本子了：${path.basename(file)}`, data: { file } }
     } catch (error) {
       return { ok: false, error: String(error?.message || error) }
@@ -1939,7 +2095,9 @@ export function createTools(input = {}) {
   add('refuse_person', (args = {}, ctx = {}) => {
     const event = ctx.event
     if (!event) return { ok: false, error: '现在不在聊天里，不知道是针对谁' }
-    const uin = String(event.from || '').replace(/\D/g, '')
+    // 模型自己判断时不用传目标；主人明确说“别理 123456”时按指定 QQ，
+    // 不能又拿当前说话人（往往就是主人）去登记。
+    const uin = String(args.uin ?? args.qq ?? args.userId ?? args.user_id ?? event.from ?? '').replace(/\D/g, '')
     if (!uin) return { ok: false, error: '不知道这次是针对谁，先别登记' }
     if (uin === String(runtime?.config?.identity?.ownerId || '')) return { ok: false, error: '这是主人，不理他做不到' }
     const minutes = Math.max(5, Math.min(1440, Number(args.minutes) || 120))
@@ -2073,12 +2231,16 @@ export function createTools(input = {}) {
       .map((key) => `${key}${TOOL_HINTS[key]}`)
       .join('、')
     // 模型过去把「沙箱」和「改自己」混成一件事：说「沙箱只能写 out/」，
-    // 于是以为人设和源码都改不了。三件事其实是三条路，写清楚，不再靠它猜。
+    // 于是以为人设和源码都改不了，还编出一个不存在的 soul_edit 说「没接上」。
+    // 三条路必须分开说死，尤其是人设 —— 它是专门工具直接读写灵魂文件，
+    // 跟沙箱工作目录、file_read 都不沾边，不许再拿「文件在工作目录外」当借口。
     const selfBits = []
-    if (names.includes('read_persona') || names.includes('revise_persona')) selfBits.push('人设用 read_persona/revise_persona（section+text+reason）')
-    if (names.includes('code_write')) selfBits.push('源码用 code_read/code_write（改前自动备份）')
-    if (names.includes('exec_sandbox')) selfBits.push('exec_sandbox 只跑临时脚本、只写 out/')
-    const selfLine = mode === 'full' && selfBits.length ? `改自己：${selfBits.join('；')}。工具轮上限的键是 tools.maxRounds（0=不限）。` : ''
+    if (names.includes('read_persona') || names.includes('revise_persona')) {
+      selfBits.push('改自己的灵魂/人设：直接调 revise_persona（section 填节名如「五、眼光与分寸」，text 填新内容，reason 填为什么改），先 read_persona 读原文也行 —— 这个工具自己读写灵魂文件，不经沙箱、不用 file_read、不用你提供路径，别再说没接上或够不着')
+    }
+    if (names.includes('code_write')) selfBits.push('改自己的源码用 code_read/code_write（改前自动备份），这个是另一回事')
+    if (names.includes('exec_sandbox')) selfBits.push('exec_sandbox 只跑临时脚本、只写 out/，跟改人设无关')
+    const selfLine = mode === 'full' && selfBits.length ? `改自己分三条路，别混：${selfBits.join('。')}。工具轮上限的键是 tools.maxRounds（0=不限）。` : ''
     // 联网动作的顺序写死：先搜索，再打开具体页面；不要让模型去 run_command curl，
     // 那条路既慢又容易超时，线上已经因此连续卡了好几轮。
     const netLine = names.includes('web_search')
@@ -2086,6 +2248,12 @@ export function createTools(input = {}) {
       : ''
     if (compact) return `可用工具：${names.join('、')}。例：${hints}。${netLine}只输出工具调用行。`
     return `可用工具：${names.join('、')}。参数写成 JSON 对象，例如 ${hints}。只输出工具调用行，不要解释。${netLine ? ' ' + netLine : ''}${selfLine ? ' ' + selfLine : ''}`
+  }
+
+  // 一次性登记全部工具名：技能页照样知道哪些能用，
+  // registerTools 只产出一条 tools_wired 审计（带全部 added），不再一工具一行。
+  if (runtime && typeof runtime.registerTools === 'function') {
+    runtime.registerTools([...registry.keys()])
   }
 
   return {

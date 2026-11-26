@@ -145,7 +145,10 @@ const RAW_ITEMS = [
 
   // ── 身份与人设 ────────────────────────────────────────────────
   text('persona.name', '名字', 'persona', { maxLen: 24 }),
-  text('persona.persona', '人设正文', 'persona', { multiline: true, maxLen: 20_000, risk: RISK.MEDIUM, hint: '改这段会直接改变说话方式' }),
+  bool('persona.enabled', '应用人设正文', 'persona', {
+    hint: '关掉后这份正文不进提示词；灵魂文件、名字和主人识别照旧生效，正文不删随时可再开',
+  }),
+  text('persona.persona', '人设正文', 'persona', { multiline: true, maxLen: 20_000, risk: RISK.MEDIUM, hint: '关掉右边的开关就能停用这份正文，不必清空这里' }),
   // 「话多话少」是倾向，不是字数上限。
   // 为什么不再有「每条最多几个字」：那个旋钮有两处坏处 ——
   //   1. 键名对不上（面板写 maxReplyChars，运行时读 partChars），一直空转；
@@ -236,10 +239,10 @@ const RAW_ITEMS = [
   // ── 说话的节奏 ────────────────────────────────────────────────
   num('guard.replyQuotaPerHour', '每群每小时最多回几条', 'guard', { min: 1, max: 200, hint: '按回复算，不按气泡；一句话拆三条只占一条' }),
   num('guard.perMinute', '每个会话每分钟最多回几条', 'guard', { min: 1, max: 60, hint: '按回复算，不按气泡；一个群刷屏不影响私聊和别的群' }),
-  num('group.followUpSeconds', '群聊接话窗口', 'guard', { min: 30, max: 600, unit: '秒', hint: '同一个人接着说的窗口：窗口内不 @ 也接；只对群聊生效' }),
+  num('group.followUpSeconds', '群聊接话窗口', 'guard', { min: 30, max: 600, unit: '秒', hint: '同一个人接着说的窗口：窗口内不 @ 也会按接话概率决定接不接；只对群聊生效' }),
   num('group.followUpMaxTurns', '群聊最多接几轮', 'guard', { min: 1, max: 20, unit: '轮', hint: '同一个人连续接话到上限就关窗，等下一个人 @ 或起新话题' }),
   bool('group.attentionModelJudge', '换人接话时多问一次模型', 'guard', { hint: '旧窗口还热、但快判据拿不准时，用小模型确认对方是不是在接深蓝；关掉则按原规则不接' }),
-  num('group.followUpChance', '群聊接话概率', 'guard', { min: 0, max: 100, step: 5, unit: '%', hint: '命中续聊标签后，按这个概率决定要不要接下一句' }),
+  num('group.followUpChance', '群聊接话概率', 'guard', { min: 0, max: 100, step: 5, unit: '%', hint: '除了真 @、戳一戳和主人的指令，群里的接话（续聊、换人、叫名字、在吗、兴趣词）都按这个概率决定接不接' }),
   list('group.interests', '感兴趣的内容', 'guard', { hint: '一行一个词；按概念匹配，不要求原词，比如「游戏」也会认出手游、开黑、副本' }),
   num('guard.firstDelayMs', '首条等待下限', 'guard', { min: 0.3, max: 30, step: 0.5, unit: '秒', scale: 1000, hint: '打字台算出的等待不会低于这个值；长回复会更久' }),
   num('guard.minGapMs', '两条之间至少隔多久', 'guard', { min: 0.3, max: 10, step: 0.1, unit: '秒', scale: 1000, hint: '两条之间、以及分条之间都守这条下限' }),

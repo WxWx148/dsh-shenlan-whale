@@ -83,6 +83,25 @@ function segmentText(seg) {
 }
 
 /**
+ * 图片段 → 内部认的图片形状。
+ *
+ * file_id 和 path 必须带上：转发里的图 url 是带 rkey 的临时链接，几小时就废；
+ * 过期之后只剩 file（QQ 的原始文件名），协议端根本不认这个名字，于是
+ * 无论首屏还是 image_read 都会得到「这张图取不到」。拿 file_id 回去问协议端
+ * 才取得到 —— 这也是转发里的图（尤其嵌套那层）最常见的卡点。
+ */
+function picOf(seg) {
+  const data = seg?.data || {}
+  return {
+    file: String(data.file || ''),
+    fileId: String(data.file_id || data.fileId || ''),
+    path: String(data.path || ''),
+    url: String(data.url || ''),
+    summary: String(data.summary || ''),
+  }
+}
+
+/**
  * 转发总数挂在数组上（不可枚举）：调用方一直按数组用，加两个字段不破坏形状，
  * 但摘要层能据此说清「一共多少条、这次只取到多少」。
  */
@@ -116,11 +135,7 @@ function historyItem(item, { scope, id, selfId } = {}) {
     } else if (type === 'file') texts.push(`[文件:${String(seg?.data?.name || seg?.data?.file || '')}]`)
     else if (type === 'record') texts.push('[语音]')
     else if (type === 'image') {
-      images.push({
-        file: String(seg?.data?.file || ''),
-        url: String(seg?.data?.url || ''),
-        summary: String(seg?.data?.summary || ''),
-      })
+      images.push(picOf(seg))
     } else if (type === 'reply') {
       replyId = String(seg?.data?.id ?? seg?.data?.message_id ?? '')
       replySummary = String(seg?.data?.content ?? seg?.data?.summary ?? '').trim().slice(0, 300)
@@ -287,6 +302,9 @@ export function toRaw(ev, options = {}) {
   let atMe = false
   let atAll = false
   const atOthers = []
+  // @ 段里带的显示名（有的协议端会给）：只有号码时，模型认不出被 @ 的人是谁。
+  // 存成 QQ → 名字；拿不到名字的号不进这张表，上层会退回显示号码。
+  const atNames = {}
   let hasImage = false
   let replyId = ''
   let replySummary = ''
@@ -300,17 +318,15 @@ export function toRaw(ev, options = {}) {
     if (type === 'text') texts.push(String(seg?.data?.text ?? ''))
     else if (type === 'at') {
       const qq = String(seg?.data?.qq ?? '')
+      const name = String(seg?.data?.name ?? '').trim()
+      if (qq && qq !== 'all' && name) atNames[qq] = name.slice(0, 40)
       if (qq === 'all') atAll = true
       else if (selfId && qq === selfId) atMe = true
       // 这条消息 @ 了别人：即使还在 follow-up 窗口里，也不该接。
       else if (qq) atOthers.push(qq)
     } else if (type === 'image') {
       hasImage = true
-      images.push({
-        file: String(seg?.data?.file || ''),
-        url: String(seg?.data?.url || ''),
-        summary: String(seg?.data?.summary || ''),
-      })
+      images.push(picOf(seg))
     } else if (type === 'reply') {
       replyId = String(seg?.data?.id ?? seg?.data?.message_id ?? '')
       // 有的协议端会把被引用内容的摘要塞在 reply 段里；有就先留着，
@@ -356,6 +372,7 @@ export function toRaw(ev, options = {}) {
       groupId: isGroup ? String(ev.group_id ?? '') : '',
       senderName: String(ev.sender?.card || ev.sender?.nickname || ''),
       atOthers,
+      ...(Object.keys(atNames).length ? { atNames } : {}),
       images,
       replyId,
       replySummary,
@@ -768,10 +785,22 @@ export class OneBotChannel {
 
     const raw = toRaw(payload, { selfId: String(this.config.channel?.selfId || '') || this.selfId || '' })
     if (!raw) return
+    // 心跳不进事件链。它的价值在收到帧那一刻就兑现了：
+    //   · ws message 回调里 lastFrameAt = now → state() 的 45 秒在线判据
+    //   · 上面 self_id 兜底也照旧记
+    // 再往下走 raw → onRaw → turn → events.jsonl 没有任何读取方：
+    // 实测 11364 行事件里 7883 行心跳（69%、3MB）全是白写。
+    // 在这里丢：不构造下游事件、不落盘，在线判据分毫不动。
+    if (raw.kind === KIND.HEARTBEAT) return
     if (raw.kind === 'message' || raw.kind === 'image') this.lastInboundAt = this.now()
     // 语音一进来就让 QQ 原生接口先转：PTT 在 NTQQ 缓存里越新越稳。
     // 这一步不等结果，turn 的合并窗口结束前通常已经回来了。
-    if (raw.payload?.voices?.length && raw.messageId) {
+    //
+    // SnowLuma 例外：它的 pttTrans 对 AMR 语音实测回 errCode=9 / 等通道回应超时，
+    // 每次都白等几秒再走本地 SenseVoice（2026-11-23 日志 2/2）。这条路径直接跳过，
+    // 少一个挂起的请求，也少一条 voice_native_failed 噪音。
+    const nativeVoice = String(this.config.channel?.backend || '').toLowerCase() !== 'snowluma'
+    if (nativeVoice && raw.payload?.voices?.length && raw.messageId) {
       void this.getVoiceText(raw.messageId).then((heard) => {
         if (heard.ok && heard.text) raw.payload.voiceText = heard.text
       }).catch(() => {})
@@ -1083,56 +1112,116 @@ export class OneBotChannel {
       .sort((a, b) => a.at - b.at)
   }
 
-  /** 展开合并转发。limit 默认 8；depth>0 时再展开一层嵌套转发 */
-  async getForward(id, limit = 8, depth = 0) {
+  /**
+   * 展开合并转发。
+   *
+   * depth 是「还要往下钻几层嵌套转发」：
+   *   0 = 只读外层（默认；调试面板和用例按这个口径）
+   *   2 = 外层 + 它里面套的那层 + 再里面那层 —— 「转发里的转发」至少要 2 才读得到。
+   *
+   * 线上踩过的坑：主调用只传 1，于是「转发里的转发」永远只剩
+   * `↳ [嵌套转发]` 一行占位，模型据此回「里面没写」。这是两层结构的死穴，
+   * 不是模型不肯读。
+   *
+   * 另外三条硬规矩：
+   *   · 子内容插在**父节点后面**，不是追加到末尾。转发节点常常没有时间戳，
+   *     摘要层会退回原顺序，追加末尾等于把内层内容搬到整段时间线之外。
+   *   · 钻过的 id 记进 seen：A 转 B、B 转 A 不会来回打转；left 是本次请求预算。
+   *   · 读不到就留一行说明，绝不静默 —— 空的占位会被当成「那里什么都没有」。
+   */
+  async getForward(id, limit = 8, depth = 0, state = null) {
     const empty = markForwardMeta([], 0, false)
+    const note = (rows, text) => {
+      Object.defineProperty(rows, 'forwardNote', { value: String(text || ''), enumerable: false })
+      return rows
+    }
+    const key = String(id || '')
+    if (!key) return note(empty, '没有转发 id')
+    // 一次展开最多打多少次协议端：一段转发里挂几十段转发时，不能把接口打爆
+    const book = state || { seen: new Set(), left: 24 }
+    if (book.seen.has(key)) return note(markForwardMeta([], 0, false), '就是上面同一段，没有重复展开')
+    if (book.left <= 0) return note(markForwardMeta([], 0, false), '一次最多展开 24 段嵌套，这段没再看')
+    book.seen.add(key)
+    book.left -= 1
     try {
-      const data = await this.sendRaw('get_forward_msg', { id: String(id || '') }, 10000)
+      const data = await this.sendRaw('get_forward_msg', { id: key }, 10000)
       const nodes = Array.isArray(data?.messages) ? data.messages : Array.isArray(data?.message) ? data.message : []
       const max = Math.max(1, Math.min(200, Number(limit) || 8))
       // 协议端给的总条数。超过 200 时不能只报「共 200 条」——那是在骗人，
       // 用户会以为整段转发就这些，模型也不会想到还有没读到的部分。
       const total = nodes.length
+      // forwardId 之外还要留住 segment 本体：有的实现不给 id，直接把内容塞在里面
+      const inlineOf = new Map()
       const rows = nodes.slice(0, max).map((node) => {
         const sender = String(node?.sender?.card || node?.sender?.nickname || node?.nickname || '')
         const raw = node?.content ?? node?.message
         const segments = segmentsOf(raw)
         const text = segments.map((seg) => segmentText(seg)).join('').trim()
-        const imageItems = segments.filter((seg) => seg?.type === 'image').map((seg) => ({
-          file: String(seg?.data?.file || ''),
-          url: String(seg?.data?.url || ''),
-          summary: String(seg?.data?.summary || ''),
-        }))
+        const imageItems = segments.filter((seg) => seg?.type === 'image').map(picOf)
         const images = imageItems.length
         const forward = segments.find((seg) => seg?.type === 'forward')
         const forwardId = String(forward?.data?.id ?? forward?.data?.resid ?? '')
         const time = Number(node?.time) * 1000 || 0
-        return { sender, text, images, imageItems, forwardId, time }
+        const row = { sender, text, images, imageItems, forwardId, time }
+        // 以行对象为键：rows 会被 splice 变长，下标不再对应 nodes
+        if (forward?.data) inlineOf.set(row, forward.data)
+        return row
       })
       // 嵌套转发：外层只给了 [嵌套转发]，真正内容在 id 后面。
-      // 只在调用方明确要 depth=1 时多取一层，默认调用（含用例）保持旧口径。
-      if (depth > 0 && rows.some((row) => row.forwardId)) {
+      // 只在调用方明确要 depth>0 时往下钻，默认调用（含用例）保持旧口径。
+      let nestedCount = 0
+      if (depth > 0) {
         for (const row of rows.slice()) {
-          if (!row.forwardId || rows.length >= max + 60) continue
+          if (!row.forwardId) {
+            // 没有 id 但有内联内容：读不了第二次，至少把里面的字读出来
+            const inline = inlineOf.get(row)
+            const inner = segmentsOf(inline?.content ?? inline?.message)
+            const said = inner.map((seg) => {
+              const one = segmentsOf(seg?.content ?? seg?.message)
+              return (one.length ? one : [seg]).map(segmentText).join('').trim()
+            }).filter(Boolean)
+            if (said.length) row.text = `[内联转发 ${said.length} 条：${said.join(' / ').slice(0, 200)}]`
+            continue
+          }
+          // 父节点本身也算一条；给嵌套内容留出余量，但不能无限长
+          if (rows.length >= max + 120) break
+          let nested = []
           try {
-            const nested = await this.getForward(row.forwardId, Math.min(60, max), depth - 1)
-            for (const child of nested) {
-              rows.push({
-                ...child,
-                text: '↳ ' + String(child.text || ''),
-                time: child.time || row.time,
-              })
-              if (rows.length >= max + 60) break
-            }
-          } catch {}
+            nested = await this.getForward(row.forwardId, Math.min(60, max), depth - 1, book)
+          } catch (error) {
+            row.text = `[嵌套转发没读到：${String(error?.message || error).slice(0, 60)}]`
+            continue
+          }
+          if (!nested.length) {
+            row.text = `[嵌套转发：${nested.forwardNote || '里面没有可读的内容'}]`
+            continue
+          }
+          // 父节点留一句「转了多少条」，让人知道下面那些是谁转的。
+          // 里面还套着转发时单独点一句：否则「转发了 3 条」会被读成 3 个人发了言。
+          const deep = nested.filter((one) => one && one.forwardId).length
+          const own = nested.length - deep
+          row.text = own
+            ? (deep ? `[转发了 ${own} 条，另有 ${deep} 条是里面又套的转发]` : `[转发了 ${own} 条，内容见下]`)
+            : `[里面套着 ${deep} 条转发]`
+          const kids = nested.map((child) => ({
+            ...child,
+            text: '↳ ' + String(child.text || ''),
+            time: child.time || row.time,
+          }))
+          // 插在父节点后面：追加到末尾会让内层内容跑到整段时间线之外
+          rows.splice(rows.indexOf(row) + 1, 0, ...kids)
+          nestedCount += kids.length
+          if (rows.length >= max + 120) break
         }
       }
       // 不再因为 text 为空就整条删掉：图片、表情、@、卡片、嵌套转发
       // 本身也是「这条记录里发生了什么」，删掉之后时间线会出现看不见的空洞。
-      const finalTotal = Math.max(total, rows.length)
-      return markForwardMeta(rows, finalTotal, finalTotal > max)
-    } catch {
-      return empty
+      const marked = markForwardMeta(rows, total, total > max)
+      // 嵌进去多少条单独报：调用方要说明「外层 N 条，另有 M 条是里面套的」
+      Object.defineProperty(marked, 'forwardNested', { value: nestedCount, enumerable: false })
+      return marked
+    } catch (error) {
+      return note(markForwardMeta([], 0, false), `协议端没给出来（${String(error?.message || error).slice(0, 60)}），这段读不到`)
     }
   }
 
