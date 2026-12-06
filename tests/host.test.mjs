@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
-const { cleanReply, createHostRunner, resolveModel, sessionIdOf, workspaceOf } = await import('../app/index.mjs')
+const { cleanReply, createHostRunner, maskForModel, resolveModel, sessionIdOf, workspaceOf } = await import('../app/index.mjs')
 
 let passed = 0
 async function check(name, fn) {
@@ -47,6 +47,26 @@ await check('模型：面板 provider/model 优先', async () => {
   await runner('x')
   assert.equal(calls[0].provider, 'p')
   assert.equal(calls[0].model, 'm')
+})
+
+await check('送进模型的提示词里挡词被替换：原文一个字都不许进去', () => {
+  assert.equal(maskForModel('iwara是什么'), '［已屏蔽］是什么')
+  assert.equal(maskForModel('IWARA 是什么'), '［已屏蔽］ 是什么', '大小写不敏感')
+  assert.equal(maskForModel('ｉｗａｒａ是什么'), '［已屏蔽］是什么', '全角形态也要挡')
+  assert.equal(maskForModel('前面 iwara 后面'), '前面 ［已屏蔽］ 后面')
+  assert.equal(maskForModel('别的词不受影响'), '别的词不受影响')
+  assert.equal(maskForModel(''), '')
+  // 词里的正则元字符要转义，否则一个「.」会把整段替换没
+  assert.equal(maskForModel('a.b aXb', ['a.b']), '［已屏蔽］ aXb')
+})
+
+await check('模型：runner 出口统一遮挡，用户原文改了也进不去', async () => {
+  const { ctx, calls } = fakeCtx([{ type: 'text-delta', text: '好' }, { type: 'finish', kind: 'stop' }])
+  const runner = await createHostRunner({ ctx })
+  await runner('引用里说：iwara 是什么')
+  const sent = calls[0].messages[0].content[0].text
+  assert.match(sent, /［已屏蔽］/)
+  assert.doesNotMatch(sent, /iwara/i, '这一段是真正发给模型的，不能留原文')
 })
 
 await check('模型：没有 llm 服务返回 null，不炸插件', async () => {

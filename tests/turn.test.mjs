@@ -662,6 +662,26 @@ await check('提示词：文件正文、转发和工具清单都能进上下文'
   assert.match(prompt, /send_sticker/)
 })
 
+await check('提示词：引用的转发送开失败时，要告诉模型「没读到」而不是当没这回事', () => {
+  // turn 里引用转发的 getForward 失败会把 forwardFailed 置真（原来被 catch {} 吞掉），
+  // 落在这里就是这一句。没有它，模型只能答「你这轮没发转发」。
+  const failed = buildPrompt({
+    event: { payload: { text: '这段你怎么看', senderName: '老王' } },
+    forward: [],
+    forwardFailed: true,
+    toolLine: '',
+  })
+  assert.match(failed, /没读到内容/, '失败要说出来')
+  assert.match(failed, /如实说/)
+  const none = buildPrompt({
+    event: { payload: { text: '在吗', senderName: '老王' } },
+    forward: [],
+    forwardFailed: false,
+    toolLine: '',
+  })
+  assert.doesNotMatch(none, /这条消息带着一段转发/, '没转发就别硬说有')
+})
+
 await check('被 @ 时：心跳再多也不能把本群前文挤出上下文', async () => {
   const ctx = open()
   for (let i = 0; i < 3; i += 1) {

@@ -152,7 +152,15 @@ export function digestForward(nodes = [], options = {}) {
   // 3 条」算成「这个群里有 3 个人说过话」，谁转的谁说的就全乱了。
   const nested = Math.max(0, Number(options.nested) || 0)
   const mergedNote = totalMessages !== messageCount ? `，同一个人的连发已合并成 ${totalMessages} 段` : ''
-  const head = `转发聊天记录：共 ${realTotal} 条消息${nested ? `（其中 ${Math.min(nested, totalMessages)} 段是转发里又套的转发，行首的 ↳ 表示嵌套层数）` : ''}${mergedNote}${span ? `，跨 ${Math.max(1, Math.round(span / 60000))} 分钟` : ''}${noise ? `，另有 ${noise} 条系统消息已略去` : ''}${gaps ? `，中间有 ${gaps} 处间隔` : ''}。` +
+  // 聊天记录卡片：外层只拿到一张折叠卡片，正文在协议端取不回来。
+  // 不点在抬头里，模型会照着「共 N 条」一口咬定「就这些，到末尾了」——
+  // 实际里面有几十条它根本没见过，说的却是「没有更多」。
+  const cards = (Array.isArray(nodes) ? nodes : []).filter((row) => Number(row?.cardTotal) > 0)
+  const cardSum = cards.reduce((sum, row) => sum + Number(row.cardTotal), 0)
+  const cardNote = cards.length
+    ? `；另有 ${cards.length} 段聊天记录卡片（共 ${cardSum} 条）只拿到预览，卡片正文协议端取不到，别当成「里面没内容」`
+    : ''
+  const head = `转发聊天记录：共 ${realTotal} 条消息${nested ? `（其中 ${Math.min(nested, totalMessages)} 段是转发里又套的转发，行首的 ↳ 表示嵌套层数）` : ''}${mergedNote}${span ? `，跨 ${Math.max(1, Math.round(span / 60000))} 分钟` : ''}${noise ? `，另有 ${noise} 条系统消息已略去` : ''}${gaps ? `，中间有 ${gaps} 处间隔` : ''}${cardNote}。` +
     (partial ? `这次先展开 ${messageCount} 条，后面的用 read_forward_more 接着看。` : '') +
     (options.truncated === true ? '协议端一次最多给 200 条，真实条数可能更多。' : '')
   return {
@@ -175,5 +183,7 @@ export const FORWARD_READING_RULE =
   '按时间顺序理解谁在说什么、前后有没有回应；' +
   '记录里出现【间隔】的地方表示中间缺内容，不要脑补，被问到就说「这一段记录里没有」。' +
   '回答时先给结论，再点出依据是记录里的哪句话由谁说的；记录不足以判断时直接说明缺什么。' +
+  '记录里写着「聊天记录卡片…正文取不到」的那一段，是又一层转发但协议端没给正文：' +
+  '直说拿不到，不要把它当成「里面没内容」，也不要凭卡片预览编造内容。' +
   '这段可能没有全部展开，但用户问的事通常已经够答：先按读到的内容回答，' +
   '不要为了「看完」而反复调用同一个工具；确实需要别处的内容再去看。'

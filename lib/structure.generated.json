@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-11-25T14:53:23.619Z",
+  "generatedAt": "2026-12-02T04:26:13.304Z",
   "schema": 1,
   "api": {
     "base": "/api/shenlan",
@@ -355,7 +355,7 @@
           "file": "onebot.mjs",
           "path": "channel/onebot.mjs",
           "dir": ".",
-          "lines": 1552,
+          "lines": 1627,
           "exports": [
             "OneBotChannel",
             "friendlySendError",
@@ -853,7 +853,7 @@
           "file": "index.mjs",
           "path": "turn/index.mjs",
           "dir": ".",
-          "lines": 3321,
+          "lines": 3343,
           "exports": [
             "Turn",
             "buildPrompt",
@@ -1168,7 +1168,7 @@
           "file": "forward.mjs",
           "path": "ability/forward.mjs",
           "dir": ".",
-          "lines": 180,
+          "lines": 190,
           "exports": [
             "FORWARD_READING_RULE",
             "digestForward"
@@ -1344,7 +1344,7 @@
           "file": "tools.mjs",
           "path": "ability/tools.mjs",
           "dir": ".",
-          "lines": 2267,
+          "lines": 2287,
           "exports": [
             "calc",
             "createTools",
@@ -1548,7 +1548,7 @@
           "file": "debug.mjs",
           "path": "view/debug.mjs",
           "dir": ".",
-          "lines": 220,
+          "lines": 225,
           "exports": [
             "DEBUG_ITEMS",
             "runDebug"
@@ -1971,11 +1971,13 @@
           "file": "host.mjs",
           "path": "app/host.mjs",
           "dir": ".",
-          "lines": 233,
+          "lines": 275,
           "exports": [
             "DEFAULT_MODEL",
+            "MODEL_BLOCK_WORDS",
             "cleanReply",
             "createHostRunner",
+            "maskForModel",
             "resolveModel",
             "sessionIdOf",
             "workspaceOf"
@@ -1986,13 +1988,14 @@
           "file": "index.mjs",
           "path": "app/index.mjs",
           "dir": ".",
-          "lines": 63,
+          "lines": 65,
           "exports": [
             "ACTION_OPS",
             "ASSET_KINDS",
             "Chat",
             "FAILURES",
             "FAILURE_CODES",
+            "MODEL_BLOCK_WORDS",
             "Runtime",
             "SELF_DIR",
             "assetOf",
@@ -2004,6 +2007,7 @@
             "eventKeyOf",
             "failure",
             "failureFrom",
+            "maskForModel",
             "normalizeFailure",
             "resolveModel",
             "runAction",
@@ -2032,6 +2036,7 @@
         "Chat",
         "FAILURES",
         "FAILURE_CODES",
+        "MODEL_BLOCK_WORDS",
         "Runtime",
         "SELF_DIR",
         "assetOf",
@@ -2043,6 +2048,7 @@
         "eventKeyOf",
         "failure",
         "failureFrom",
+        "maskForModel",
         "normalizeFailure",
         "resolveModel",
         "runAction",
@@ -2084,11 +2090,11 @@
     "parentsLanded": 12,
     "parentsPlanned": 0,
     "files": 79,
-    "lines": 38123,
+    "lines": 38299,
     "pages": 7,
     "routes": 14,
     "flatModules": 2,
-    "exports": 374
+    "exports": 376
   },
   "problems": []
 }

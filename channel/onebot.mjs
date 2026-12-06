@@ -74,7 +74,13 @@ function segmentText(seg) {
   if (type === 'video' || type === 'shortvideo') return '[视频]'
   if (type === 'file') return '[文件]'
   if (type === 'forward') return '[嵌套转发]'
-  if (type === 'json' || type === 'xml' || type === 'markdown') return '[卡片]'
+  // 聊天记录卡片单独说清楚：写「卡片」两个字，模型会当成一张图或一条链接，
+  // 完全想不到里面还压着几十条聊天记录。
+  if (type === 'json' || type === 'xml' || type === 'markdown') {
+    const card = multiMsgCard(seg)
+    if (card) return card.total > 0 ? `[聊天记录卡片：共 ${card.total} 条]` : '[聊天记录卡片]'
+    return '[卡片]'
+  }
   if (type === 'location') return '[位置]'
   if (type === 'redbag' || type === 'hongbao') return '[红包]'
   if (type === 'poke') return '[戳一戳]'
@@ -99,6 +105,66 @@ function picOf(seg) {
     url: String(data.url || ''),
     summary: String(data.summary || ''),
   }
+}
+
+/** xml 实体折回字符：卡片标题里 `&amp;` `&#39;` 很常见，不折会让标题变成乱码 */
+function decodeXmlText(text) {
+  return String(text || '')
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"').replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&')
+    .trim()
+}
+
+/** 聊天记录卡片：`serviceID=35 action=viewMultiMsg`，正文是一段被折叠的转发 */
+const MULTI_MSG_CARD = /action\s*=\s*["']viewMultiMsg["']/i
+
+/**
+ * 识别「聊天记录卡片」并把它读成人能看的形状。
+ *
+ * 转发里又套一段转发时，QQ 常给它发成**卡片**而不是 forward 段：
+ * `<msg serviceID="35" action="viewMultiMsg" m_fileName="…" m_resid="…" tSum="67">`，
+ * 里面只有标题预览和总条数。以前这里一律折成 `[卡片]`，模型于是以为
+ * 「这段转发就 6 条、到末尾了」—— 实际里面有 67 条根本没读。
+ *
+ * 能不能展开取决于 `m_resid`（真正的 long-msg 资源号）：
+ * 有就能再 `get_forward_msg` 一次；没有（很多第三方客户端只给 uuid）就
+ * 只能把条数和预览交出去，如实说「正文取不到」，不能让模型编。
+ */
+function multiMsgCard(seg) {
+  const type = String(seg?.type || '')
+  if (type !== 'xml' && type !== 'json') return null
+  const raw = String(seg?.data?.data || seg?.data?.xml || '')
+  if (!raw || !MULTI_MSG_CARD.test(raw)) return null
+  const attr = (name) => {
+    const hit = raw.match(new RegExp(`\\b${name}\\s*=\\s*["']([^"']*)["']`, 'i'))
+    return hit ? decodeXmlText(hit[1]) : ''
+  }
+  const total = Number(attr('tSum')) || 0
+  const resId = attr('m_resid')
+  const fileName = attr('m_fileName')
+  // 标题第一条是「群聊的聊天记录」这种抬头，不是内容，去掉
+  const preview = [...raw.matchAll(/<title[^>]*>([\s\S]*?)<\/title>/gi)]
+    .map((one) => decodeXmlText(one[1]))
+    .filter((one) => one && !/(的聊天记录|聊天记录)$/.test(one))
+    .slice(0, 6)
+  return {
+    total,
+    resId,
+    fileName,
+    preview,
+    // 只有 res_id 才是能再查一次的句柄；uuid 拿去问协议端只会得到空载荷
+    expandable: !!resId,
+  }
+}
+
+/** 卡片读不回来时给模型看的那一行：条数 + 预览，够它判断值不值得再问 */
+function cardText(card) {
+  const head = card.total > 0 ? `[聊天记录卡片：共 ${card.total} 条` : '[聊天记录卡片'
+  const preview = card.preview.length ? `，预览：${card.preview.join(' / ')}` : ''
+  return `${head}${preview}；卡片正文协议端没给，取不到]`
 }
 
 /**
@@ -1043,11 +1109,11 @@ export class OneBotChannel {
       }).join('').trim()
       const images = segments
         .filter((seg) => seg?.type === 'image')
-        .map((seg) => ({
-          file: String(seg?.data?.file || ''),
-          url: String(seg?.data?.url || ''),
-          summary: String(seg?.data?.summary || ''),
-        }))
+        // 这里曾经另写一套 {file, url, summary} 的映射，把 file_id 和 path 丢了。
+        // 后果很具体：get_msg 给的 url 常是带 rkey 的临时链接，几小时就废，
+        // 废了之后 imageBuffer 只剩 QQ 的原始文件名，协议端不认 → 「这张图取不到」。
+        // 统一走 picOf，和普通消息、历史消息、转发节点同一个口径。
+        .map(picOf)
       const forward = segments.find((seg) => seg?.type === 'forward')
       if (!text && !images.length && !forward) {
         const fromHistory = await this.#messageFromHistory(id, options.conversation)
@@ -1160,9 +1226,18 @@ export class OneBotChannel {
         const imageItems = segments.filter((seg) => seg?.type === 'image').map(picOf)
         const images = imageItems.length
         const forward = segments.find((seg) => seg?.type === 'forward')
+        // 「聊天记录卡片」也是一种嵌套转发，只是换了个壳。有 res_id 就按转发继续钻；
+        // 只有 uuid 的话协议端取不回来（实测 SSP 回空载荷），那就把条数和预览交出去。
+        const card = forward ? null : (segments.map((seg) => multiMsgCard(seg)).find(Boolean) || null)
         const forwardId = String(forward?.data?.id ?? forward?.data?.resid ?? '')
+          || (card?.expandable ? card.resId : '')
         const time = Number(node?.time) * 1000 || 0
-        const row = { sender, text, images, imageItems, forwardId, time }
+        const row = { sender, text: card && !card.expandable ? cardText(card) : text, images, imageItems, forwardId, time }
+        // 留在原地没展开的卡片：摘要层要把它算进「这段里还有 N 条没读到」
+        if (card && !card.expandable) {
+          row.cardTotal = card.total
+          row.cardPreview = card.preview
+        }
         // 以行对象为键：rows 会被 splice 变长，下标不再对应 nodes
         if (forward?.data) inlineOf.set(row, forward.data)
         return row

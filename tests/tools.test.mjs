@@ -463,6 +463,52 @@ await check('看图：当前消息没图时，自动用同会话最近一张', a
   }
 })
 
+await check('看图：下载抖一下要能自愈，别把瞬时失败当成图没了', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'whale-tool-retry-'))
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64')
+  const original = globalThis.fetch
+  let calls = 0
+  // 第一次 502（CDN 抽一下），第二次正常 —— 实测线上就是这么丢图的
+  globalThis.fetch = async () => {
+    calls += 1
+    if (calls === 1) return { ok: false, status: 502, headers: { get: () => '' }, arrayBuffer: async () => new ArrayBuffer(0) }
+    return { ok: true, status: 200, headers: { get: () => 'image/png' }, arrayBuffer: async () => png }
+  }
+  try {
+    const runtime = fakeRuntime(dir, [])
+    runtime.describeImageFile = async () => ({ ok: true, text: '图是一张海报' })
+    const tools = createTools({ ...deps, runtime })
+    const out = await tools.call('image_read', {}, {
+      event: { conversation: 'group:1', payload: { images: [{ file: '', url: 'https://cdn/a.png' }] } },
+    })
+    assert.equal(calls, 2, '第一次 5xx 之后要再试一次')
+    assert.equal(out.ok, true, '重试成功就该正常出结果，不能回「这张图取不到」')
+    assert.match(out.text, /海报/)
+  } finally {
+    globalThis.fetch = original
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await check('看图：一条消息多张图时，source:recent 也要认 index', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'whale-tool-idx-'))
+  try {
+    const first = path.join(dir, 'a.png')
+    const second = path.join(dir, 'b.gif')
+    writeFileSync(first, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64'))
+    writeFileSync(second, Buffer.from('GIF89a' + 'A'.repeat(20), 'latin1'))
+    const runtime = fakeRuntime(dir, [{ conversation: 'group:1', images: [{ file: first }, { file: second }] }])
+    let got = Buffer.alloc(0)
+    runtime.describeImageFile = async (file) => { got = readFileSync(file); return { ok: true, text: '第二张' } }
+    const tools = createTools({ ...deps, runtime })
+    const out = await tools.call('image_read', { source: 'recent', index: 2 }, { event: { conversation: 'group:1', payload: {} } })
+    assert.equal(out.ok, true)
+    assert.equal(got.subarray(0, 3).toString('latin1'), 'GIF', 'index:2 就该看第二张，不能永远拿第一张')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 await check('回忆：只在说过的原话里找，不编造', () => {
   const rows = [
     { at: 1, scope: 'group', group: '9', from: '42', sender: '老王', text: '上次说的那家店在城南' },

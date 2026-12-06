@@ -259,6 +259,43 @@ await check('转发头部点明有几段是里面又套的转发', () => {
   assert.match(digest.text, /↳/, '要说明行首箭头表示嵌套层数')
 })
 
+await check('聊天记录卡片：条数和预览要交出去，别只剩 [卡片]', async () => {
+  // 真实报文：转发里又套一段 67 条的聊天记录，QQ 把它发成 serviceID=35 的卡片，
+  // m_resid 是空的、只有 uuid。uuid 拿去问协议端只会换来「payload is empty」。
+  const cardXml = `<?xml version='1.0' encoding='UTF-8' standalone="yes"?> <msg serviceID="35" templateID="1" action="viewMultiMsg" brief="[聊天记录]" m_fileName="938ff280-0e2a-43e8-ba14-ead8020d952e" m_resid="" tSum="67" flag="3"><item layout="1"> <title color="#000000" size="34">群聊的聊天记录</title><title color="#777777" size="26">拟态冻奶昔: [图片]</title><title color="#777777" size="26">飞行血盟: 喵喵喵</title> <hr></hr> <summary color="#808080">查看67条转发消息</summary></item> <source name="群聊的聊天记录"></source> </msg>`
+  let calls = 0
+  const fake = {
+    async sendRaw() {
+      calls += 1
+      return { messages: [{ sender: { nickname: '阿三' }, content: [{ type: 'xml', data: { data: cardXml } }] }] }
+    },
+  }
+  const rows = await OneBotChannel.prototype.getForward.call(fake, 'outer', 200, 2)
+  assert.equal(calls, 1, '没有 res_id 就别拿 uuid 去打协议端：只会换来空载荷')
+  assert.equal(rows[0].forwardId, '', 'uuid 不是可用句柄，不能当转发 id')
+  assert.match(rows[0].text, /共 67 条/, '条数必须报出来')
+  assert.match(rows[0].text, /飞行血盟/, '卡片预览里的发言要带上')
+  assert.match(rows[0].text, /取不到/, '正文取不到要说清楚，不能让模型当成没内容')
+  assert.equal(rows[0].cardTotal, 67)
+
+  const digest = digestForward(rows, { total: 1 })
+  assert.match(digest.text, /聊天记录卡片/, '抬头要点明还有一段卡片没展开')
+  assert.match(digest.text, /共 67 条/)
+})
+
+await check('聊天记录卡片带 res_id 时照样往下钻', async () => {
+  const cardXml = `<msg serviceID="35" action="viewMultiMsg" m_fileName="MultiMsg_x" m_resid="res-9" tSum="3"><title>群聊的聊天记录</title></msg>`
+  const fake = Object.create(OneBotChannel.prototype)
+  fake.sendRaw = async (action, params) => {
+    if (String(params?.id) === 'res-9') {
+      return { messages: [{ sender: { nickname: '小六' }, content: [{ type: 'text', data: { text: '卡片里的原话' } }] }] }
+    }
+    return { messages: [{ sender: { nickname: '阿四' }, content: [{ type: 'xml', data: { data: cardXml } }] }] }
+  }
+  const rows = await OneBotChannel.prototype.getForward.call(fake, 'outer', 200, 2)
+  assert.ok(rows.some((row) => /卡片里的原话/.test(row.text)), '有 res_id 就该读到卡片里面')
+})
+
 await check('转发头部报真实总数，并说明这次只展开了多少', () => {
   const nodes = Array.from({ length: 18 }, (_, i) => ({ sender: '阿三', text: `第${i + 1}条内容`, time: 1700000000 + i * 60 }))
   const digest = digestForward(nodes.slice(0, 5), { maxChars: 3000, total: 18, truncated: false })

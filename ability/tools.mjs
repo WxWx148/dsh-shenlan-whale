@@ -576,19 +576,36 @@ export function createTools(input = {}) {
         if (looksImage(head)) return head
       }
     } catch {}
-    const download = async (url) => {
-      if (!/^https?:/i.test(String(url || ''))) return null
+    // 一次下载 = 一次尝试。返回 { buffer, retry }：
+    // retry=false 表示「别再试了」（非 http、超时、4xx），retry=true 表示可能是瞬时抖动。
+    const fetchOnce = async (url) => {
+      if (!/^https?:/i.test(String(url || ''))) return { buffer: null, retry: false }
       try {
         const res = await fetch(url, {
           headers: { 'user-agent': 'Mozilla/5.0', referer: 'https://qq.com/' },
           signal: AbortSignal.timeout(12_000),
         })
-        if (!res.ok) return null
+        if (!res.ok) return { buffer: null, retry: res.status >= 500 }
         const buffer = Buffer.from(await res.arrayBuffer())
-        return looksImage(buffer) && buffer.length <= imageLimit ? buffer : null
-      } catch {
-        return null
+        const ok = looksImage(buffer) && buffer.length <= imageLimit
+        // 下回来一坨不是图的东西（错误页、半开连接的残包）也算瞬时，值得再要一次
+        return { buffer: ok ? buffer : null, retry: !ok }
+      } catch (error) {
+        // 超时已经花了 12 秒，再等一轮等于把回合拖死；直接认输
+        const timeout = error?.name === 'TimeoutError' || error?.name === 'AbortError'
+        return { buffer: null, retry: !timeout }
       }
+    }
+    // 瞬时抖动（连接被重置、CDN 抽一下）和「图真的没了」在结果上长得一样。
+    // 隔 400ms 再要一次，能救回一整类「刷两遍都是空的」；真过期的图第二次同样失败，
+    // 只多一次请求，不会把「取不到」误判成「取到了」。
+    const download = async (url) => {
+      let got = await fetchOnce(url)
+      if (!got.buffer && got.retry) {
+        await new Promise((resolve) => setTimeout(resolve, 400))
+        got = await fetchOnce(url)
+      }
+      return got.buffer
     }
     let buffer = await download(pic.url)
     if (buffer) return buffer
@@ -767,7 +784,10 @@ export function createTools(input = {}) {
                 || (Array.isArray(row?.payload?.images) && row.payload.images.length > 0)),
           })?.rows || []
           rows.sort((a, b) => (Number(b.at) || 0) - (Number(a.at) || 0))
-          pic = rows[0]?.images?.[0] || rows[0]?.payload?.images?.[0] || null
+          // 这里原来是写死 [0]：recent 是唯一不支持 index 的来源，
+          // 而提示词又明说「有多张图用 index 指定第几张」——
+          // 「看第三张」于是永远拿到第一张。四个来源统一走 at()。
+          pic = at(rows[0]?.images) || at(rows[0]?.payload?.images) || null
         } catch {}
       }
       if (!pic) {

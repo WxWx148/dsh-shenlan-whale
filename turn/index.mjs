@@ -2405,8 +2405,23 @@ export class Turn {
       quote = { text: String(event.payload.replySummary).trim(), sender: '', images: [], summary: true }
     }
     // 引用里如果是转发，也要把被引用那段展开（旧版只能展开直接发的转发）
+    let quoteForwardFailed = false
     if (quote?.forwardId && this.channel && typeof this.channel.getForward === 'function') {
-      try { quote.forward = await this.channel.getForward(quote.forwardId, 50, 2) } catch {}
+      try {
+        quote.forward = await this.channel.getForward(quote.forwardId, 50, 2)
+      } catch (error) {
+        // 原来是 catch {} 一吞：不留痕、forwardFailed 也不置位。
+        // 于是提示词里既没有转发正文、也没有「没读到」，模型只能对着一张
+        // 确实存在的转发说「你这轮没发转发」——用户看到的就是装傻。
+        quoteForwardFailed = true
+        this.runtime.log('forward_fetch_failed', {
+          eventId: event.id,
+          replyId,
+          forwardId: String(quote.forwardId).slice(0, 80),
+          error: String(error?.message || error).slice(0, 160),
+          source: 'quote',
+        })
+      }
     }
     // 协议端 get_msg 取不到图片时（常见于只存了 message_id 的转发/图片），
     // 用本地事件流按 replyId 反查：图片本来就在我们收到的消息里，不能丢。
@@ -2450,7 +2465,14 @@ export class Turn {
         this.runtime.log('forward_fetch_failed', { eventId: event.id, error: '协议端返回空转发' })
       }
     }
-    if (!forwardAll.length && Array.isArray(quote?.forward)) { forwardAll = quote.forward; forwardFailed = false }
+    if (!forwardAll.length && Array.isArray(quote?.forward)) {
+      forwardAll = quote.forward
+      // 和主路径同口径：读回来是空的就算「没读到」。不然模型手里两份空，
+      // 会当成「本来就没有转发」而不是「这次没读到」。
+      forwardFailed = !forwardAll.length
+    } else if (!forwardAll.length && quoteForwardFailed) {
+      forwardFailed = true
+    }
     toolCtx.forwardAll = forwardAll
     toolCtx.quote = quote
 

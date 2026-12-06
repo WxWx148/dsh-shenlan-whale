@@ -34,6 +34,8 @@ export { Chat } from './chat.mjs'
 export {
   cleanReply,
   createHostRunner,
+  maskForModel,
+  MODEL_BLOCK_WORDS,
   resolveModel,
   sessionIdOf,
   workspaceOf,

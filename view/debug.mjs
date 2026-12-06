@@ -33,15 +33,20 @@ function safe(fn, fallback) {
 
 /** 找最近一条带转发的消息，用来真的试读一次 */
 async function forwardProbe(runtime, channel) {
-  const events = safe(() => runtime?.events?.read?.({ limit: 200, maxScan: 2000, filter: (r) => !!r?.payload?.forwardId })?.rows || [], [])
+  // 事件落盘时 payload 被摊平了（runtime.events.append 只写顶层字段），
+  // 这里以前按 r?.payload?.forwardId 过滤，永远匹配不到 —— 核对项于是永远
+  // 说「还没有转发记录」，看着像功能坏了。两种形状都认，别再写死一种。
+  const idOf = (row) => String(row?.forwardId || row?.payload?.forwardId || '')
+  const events = safe(() => runtime?.events?.read?.({ limit: 200, maxScan: 2000, filter: (r) => !!idOf(r) })?.rows || [], [])
   const latest = events[0]
-  if (!latest?.payload?.forwardId) {
+  const latestId = idOf(latest)
+  if (!latestId) {
     return { ok: true, rows: [row('最近一段转发', '还没有转发记录')], note: '等群里发过一段合并转发，这里就能直接核对解析结果。' }
   }
   if (!channel || typeof channel.getForward !== 'function') {
     return { ok: false, rows: [row('读取', '通道没接上')], note: '通道没连上时读不到转发内容。' }
   }
-  const nodes = await channel.getForward(latest.payload.forwardId, 200)
+  const nodes = await channel.getForward(latestId, 200, 2)
   const digest = digestForward(nodes, { maxChars: 3000, total: Number(nodes.forwardTotal) || nodes.length, truncated: nodes.forwardTruncated === true })
   return {
     ok: true,

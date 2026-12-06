@@ -72,6 +72,45 @@ function textOfChunk(chunk, allowReasoning = false) {
   return ''
 }
 
+/**
+ * 送进模型前的挡词表（按字面匹配，大小写不敏感）。
+ *
+ * 卡在 `callModel` 这一层是有原因的：它是**唯一**的出口 —— 当前消息、引用原文、
+ * 最近前文、转发展开、工具返回、联网读到的正文，全都拼成同一段 userPrompt 从这里过。
+ * 在消息组装处逐个拦是打地鼠，少改一处就漏一条路（转发/工具结果最容易漏）。
+ *
+ * 只替换不整条丢弃：模型仍看得懂这句话在问什么，能答「这个我不聊」，
+ * 但那个词永远进不了它的上下文。
+ */
+export const MODEL_BLOCK_WORDS = Object.freeze(['iwara'])
+/** 替换成什么：写成方括号中文标记，模型一眼能看出这里被挡过，不会当成乱码去猜 */
+const MODEL_BLOCK_MARK = '［已屏蔽］'
+
+/** 半角转全角：`ｉｗａｒａ` 这种输入法打出来的形态也要挡住，否则加个全角就绕过去了 */
+function fullWidthOf(text) {
+  return String(text).replace(/[!-~]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 0xfee0))
+}
+
+/**
+ * 把命中的词替换成标记。
+ * @param {string} text 待送进模型的整段提示词
+ * @param {readonly string[]} [words] 词表，默认 MODEL_BLOCK_WORDS
+ */
+export function maskForModel(text, words = MODEL_BLOCK_WORDS) {
+  const source = String(text ?? '')
+  if (!source) return source
+  let out = source
+  for (const word of Array.isArray(words) ? words : []) {
+    for (const form of new Set([String(word || '').trim(), fullWidthOf(String(word || '').trim())])) {
+      if (!form) continue
+      // 词里的正则元字符必须转义：一个「.」不转义会把整段文本吃掉
+      const escaped = form.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      out = out.replace(new RegExp(escaped, 'gi'), MODEL_BLOCK_MARK)
+    }
+  }
+  return out
+}
+
 /** 去掉模型误写进正文的括号思考，只留真正要说的话 */
 export function cleanReply(value) {
   let text = String(value || '').trim()
@@ -148,7 +187,10 @@ export async function createHostRunner(input = {}) {
             // 光说「只输出要说的话」会让模型把 [tool:…] 也当成不该输出的东西，
             // 结果该动手时只会嘴上答应。两条规则冲突时以行动规则为准。
             '例外：用户提示里若给了「行动规则」并要求调用工具，就只输出那几行工具调用（可以多行），不要附带解释。',
-          messages: [{ role: 'user', content: [{ type: 'text', text: String(userPrompt || '') || '（没有内容）' }] }],
+          messages: [{
+            role: 'user',
+            content: [{ type: 'text', text: maskForModel(String(userPrompt || '') || '（没有内容）') }],
+          }],
           temperature: 1,
           maxTokens,
           signal: controller.signal,

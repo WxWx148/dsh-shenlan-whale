@@ -374,6 +374,22 @@ await check('引用原文：get_msg 返回字符串 CQ 码也认得', async () =
   assert.equal(got.sender, '老李')
 })
 
+await check('引用图：file_id 和 path 必须带回来，url 过期后只剩它能取到图', async () => {
+  const channel = new OneBotChannel({ config: { channel: { enabled: true, wsUrl: 'ws://x' } } })
+  channel.sendRaw = async () => ({
+    message: [{
+      type: 'image',
+      data: { file: '8F4A.jpg', file_id: 'FID_1', path: 'D:/qq/8F4A.jpg', url: 'https://cdn/x?rkey=1' },
+    }],
+    sender: { card: '老李' },
+  })
+  const got = await channel.getMessage('1')
+  assert.equal(got.images.length, 1)
+  assert.equal(got.images[0].fileId, 'FID_1', 'file_id 不能丢：url 过期后它是唯一的取图句柄')
+  assert.equal(got.images[0].path, 'D:/qq/8F4A.jpg', 'path 是协议端本机路径，能读到就别再去下载')
+  assert.equal(got.images[0].url, 'https://cdn/x?rkey=1')
+})
+
 await check('引用图：get_msg 取不到时从本会话历史补回图片', async () => {
   const channel = new OneBotChannel({ config: { channel: { enabled: true, wsUrl: 'ws://x' } } })
   channel.sendRaw = async (action) => {
